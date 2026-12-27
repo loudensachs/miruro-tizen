@@ -30,11 +30,109 @@
     406: "Blue",
   };
   const key = (e) => keys[e.keyCode] || (e.key || "").replace("Arrow", "");
+  const sources = [embed, "https://megaplay.buzz"];
   if (window !== top) {
-    if (location.origin !== embed) return;
-    let parentOrigin;
-    function send(data) {
-      if (parentOrigin) parent.postMessage({ miruroTV: data }, parentOrigin);
+    if (!sources.includes(location.origin) || window.__miruroBridge) return;
+    window.__miruroBridge = true;
+    let connected = false,
+      video,
+      engine = "auto",
+      configured,
+      display,
+      lastSent = 0;
+    const send = (payload) => parent.postMessage({ miruroTV: payload }, origin);
+    function applyPlayer() {
+      const v = one("video"),
+        pl = one("media-player");
+      if (!v) return;
+      if (v !== video) {
+        video = v;
+        for (const name of [
+          "playing",
+          "pause",
+          "ended",
+          "error",
+          "seeked",
+          "canplay",
+        ])
+          v.addEventListener(name, () => report(true));
+      }
+      if (pl && configured !== pl && "preferNativeHLS" in pl) {
+        configured = pl;
+        const enabled =
+          engine !== "web" && !!v.canPlayType("application/vnd.apple.mpegurl");
+        if (pl.preferNativeHLS !== enabled) pl.preferNativeHLS = enabled;
+      }
+      if (!display) {
+        display = document.createElement("style");
+        // Leave the player's captions, subtitle renderer and skip controls intact.
+        display.textContent =
+          "html,body,main,strmcx-player,media-player,media-provider,video{background:transparent!important;border-radius:0!important;box-shadow:none!important}media-player,media-provider,video{filter:none!important;transform:none!important}video{object-fit:contain!important}media-controls,.vds-gestures,.vds-controls,.vds-scrim,.vds-buffering-indicator,.strmcx-idle-play,.strmcx-speed-indicator,.vds-announcer,.strmcx-status{display:none!important}html.mtv-started .strmcx-idle-poster,html.mtv-started media-poster{display:none!important}";
+        (document.head || document.documentElement).appendChild(display);
+      }
+    }
+    function report(force) {
+      if (!connected) return;
+      applyPlayer();
+      const v = video;
+      if (!v || !v.isConnected) return;
+      const now = Date.now();
+      if (!force && now - lastSent < (v.paused ? 1900 : 460)) return;
+      lastSent = now;
+      const pl = one("media-player");
+      let frames = -1,
+        buffered = 0;
+      try {
+        frames = v.getVideoPlaybackQuality
+          ? v.getVideoPlaybackQuality().totalVideoFrames
+          : v.webkitDecodedFrameCount;
+        for (let n = 0; n < v.buffered.length; n++)
+          if (v.buffered.start(n) <= v.currentTime + 0.1)
+            buffered = v.buffered.end(n);
+      } catch (_) {}
+      if (!v.paused && v.readyState >= 2)
+        document.documentElement.classList.add("mtv-started");
+      const levels =
+        pl && pl.qualities ? Array.from(pl.qualities, (q) => q.height) : [];
+      send({
+        time: v.currentTime,
+        total: isFinite(v.duration) ? v.duration : 0,
+        paused: v.paused,
+        ended: v.ended,
+        ready: v.readyState,
+        buffering: v.readyState < 3 && !v.paused,
+        buffered,
+        frames,
+        width: v.videoWidth,
+        height: v.videoHeight,
+        sound:
+          typeof v.webkitAudioDecodedByteCount === "number"
+            ? v.webkitAudioDecodedByteCount
+            : -1,
+        muted: v.muted || !v.volume,
+        mediaError: v.error ? v.error.code : 0,
+        levels,
+        nativeAvailable: !!(
+          pl &&
+          "preferNativeHLS" in pl &&
+          v.canPlayType("application/vnd.apple.mpegurl")
+        ),
+        provider: pl && pl.provider ? pl.provider.type : "",
+        cc: !!one("media-caption-button:not([aria-disabled=true])"),
+      });
+    }
+    function play(v, pl) {
+      try {
+        const action =
+          pl && pl.state && pl.state.canPlay ? pl.play() : v.play();
+        if (action && action.catch)
+          action.catch((e) => {
+            if (e.name !== "AbortError")
+              send({ playError: e.name || "Playback failed" });
+          });
+      } catch (_) {
+        send({ playError: "Playback failed" });
+      }
     }
     addEventListener("message", (e) => {
       if (
@@ -44,54 +142,64 @@
         !e.data.tvCommand
       )
         return;
-      parentOrigin = e.origin;
+      const msg = e.data,
+        c = msg.tvCommand;
+      if (c === "hello") {
+        if (engine !== msg.engine) {
+          configured = null;
+          engine = msg.engine;
+        }
+        connected = true;
+        send({ bridge: true });
+        report(true);
+        return;
+      }
+      if (!connected) return;
       const v = one("video"),
-        c = e.data.tvCommand;
+        pl = one("media-player");
       if (!v) return;
-      if (c === "Toggle" || c === "Play" || c === "Pause") {
-        if (c === "Play" || (c === "Toggle" && v.paused))
-          v.play().catch(() => send({ error: true }));
+      if (c === "Play" || c === "Toggle" || c === "Pause") {
+        if (c === "Play" || (c === "Toggle" && v.paused)) play(v, pl);
         else v.pause();
+      } else if (c === "seek" && Number.isFinite(msg.time)) {
+        v.currentTime = Math.min(v.duration || Infinity, Math.max(0, msg.time));
+      } else if (c === "cc") {
+        const toggle = one("media-caption-button:not([aria-disabled=true])");
+        if (toggle) toggle.click();
+        else {
+          const tracks = Array.from(v.textTracks).filter((t) =>
+            /subtitles|captions/.test(t.kind),
+          );
+          if (!tracks.length)
+            return send({ text: "No switchable captions on this server" });
+          const idx = tracks.findIndex((t) => t.mode === "showing") + 1;
+          tracks.forEach(
+            (t, i) => (t.mode = i === idx ? "showing" : "disabled"),
+          );
+          send({
+            text: tracks[idx]
+              ? tracks[idx].label || "Captions on"
+              : "Captions off",
+          });
+        }
+      } else if (c === "quality" && pl && pl.qualities) {
+        if (msg.time === -1) pl.qualities.autoSelect();
+        else if (pl.qualities[msg.time]) pl.qualities[msg.time].selected = true;
+      } else if (c === "sound") {
+        v.muted = false;
+        if (v.volume === 0) v.volume = 1;
       }
-      if (c === "seek" && isFinite(e.data.time))
-        v.currentTime = Math.max(
-          0,
-          Math.min(v.duration || Infinity, e.data.time),
-        );
-      if (c === "cc") {
-        const tracks = Array.from(v.textTracks).filter((t) =>
-          /captions|subtitles/.test(t.kind),
-        );
-        let i = tracks.findIndex((t) => t.mode === "showing") + 1;
-        tracks.forEach((t, j) => (t.mode = j === i ? "showing" : "disabled"));
-        send({
-          text: tracks.length
-            ? tracks[i]
-              ? tracks[i].label || tracks[i].language
-              : "Subtitles off"
-            : "No selectable subtitle tracks",
-        });
-      }
+      report(true);
     });
-    setInterval(() => {
-      const v = one("video");
-      if (v && parentOrigin)
-        send({
-          time: v.currentTime,
-          total: v.duration,
-          paused: v.paused,
-          ended: v.ended,
-          ready: v.readyState,
-        });
-    }, 450);
+    setInterval(() => report(false), 500);
     addEventListener(
       "keydown",
       (e) => {
-        if (parentOrigin && keys[e.keyCode]) {
-          e.preventDefault();
-          e.stopImmediatePropagation();
+        if (!connected || !e.isTrusted || !keys[e.keyCode]) return;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        if (!e.repeat || [37, 38, 39, 40].includes(e.keyCode))
           send({ key: key(e) });
-        }
       },
       true,
     );
@@ -314,7 +422,11 @@
       const elapsed = Date.now() - start;
       if (elapsed > 180 && !initial) main.classList.add("busy");
       if (watch) {
-        if (one("#player-container strmcx-embed")) return done();
+        if (
+          one("#player-container strmcx-embed,#player-container iframe") ||
+          one('select[aria-label="Server"]')
+        )
+          return done();
       } else if (search) {
         const data = readResults(params, elapsed);
         if (data) {
@@ -390,6 +502,7 @@
                 back();
               }),
               btn("Show site", () => {
+                document.documentElement.classList.remove("mtv-browse");
                 host.remove();
                 root = null;
               }),
@@ -433,10 +546,10 @@
   }
   function nav() {
     return [
-      btn("Home", home),
-      btn("Search", keyboard),
+      btn("Home", home, mode === "home" ? "activeTab" : ""),
+      btn("Search", keyboard, "findLink"),
       btn("Browse", browse),
-      btn("My List", library),
+      btn("My List", library, mode === "library" ? "activeTab" : ""),
       btn("Settings", settings),
     ];
   }
@@ -457,7 +570,13 @@
         ' class="' +
         (it.cls || "") +
         '">' +
-        esc(it.label) +
+        (it.cls === "findLink"
+          ? icon("search") + "Search anime"
+          : it.label === "Details"
+            ? icon("info") + "Details"
+            : it.label.startsWith("▶")
+              ? icon("play") + esc(it.label.slice(1).trim())
+              : esc(it.label)) +
         "</button>"
       );
     let prog =
@@ -470,7 +589,15 @@
       "<button" +
       attr +
       ' class="tile"><div class="art">' +
-      (a.cover ? '<img src="' + esc(a.cover) + '">' : "") +
+      (a.cover
+        ? '<img decoding="async" ' +
+          (mode === "home" && (r > 2 || c > 7) ? "data-photo" : "src") +
+          '="' +
+          esc(a.cover) +
+          '"' +
+          (mode !== "keyboard" && mode !== "home" ? ' loading="lazy"' : "") +
+          ">"
+        : "") +
       (it.resume || a.latest
         ? "<small>EP " + esc(it.resume ? a.ep : a.latest) + "</small>"
         : "") +
@@ -491,7 +618,12 @@
       '<section class="' +
       cls +
       '">' +
-      (heading ? "<h2>" + esc(heading) + "</h2>" : "") +
+      (heading
+        ? "<h2>" +
+          esc(heading) +
+          (mode === "home" ? "<span>1 / " + items.length + "</span>" : "") +
+          "</h2>"
+        : "") +
       '<div class="track">' +
       items.map((it, c) => tile(it, r, c)).join("") +
       "</div></section>"
@@ -511,12 +643,60 @@
     );
   }
   // Keep horizontal and vertical movement independent of the background art.
-  let previewTimer;
+  let previewTimer, homeLayout;
+  function measureHome() {
+    const shelves = one(".shelves", main),
+      preview = one("#preview", main);
+    if (!shelves || !preview) return null;
+    const layout = { shelves, preview, width: innerWidth };
+    for (const button of all("[data-r][data-c]", main)) {
+      const r = +button.dataset.r,
+        c = +button.dataset.c,
+        it = rows[r][c];
+      const track = button.parentNode,
+        section = track.parentNode;
+      if (!track._geom || track._geom.viewport !== innerWidth) {
+        const last = track.lastElementChild;
+        track._geom = {
+          viewport: innerWidth,
+          width: track.clientWidth,
+          end: last.offsetLeft + last.offsetWidth,
+        };
+        section._top = section.parentNode === shelves ? section.offsetTop : 0;
+        section._count = one("h2 span", section);
+        section._heading = txt(one("h2", section)).split("1 /")[0].trim();
+        section._photos = Array.from(track.children, (child) =>
+          one("img[data-photo]", child),
+        );
+      }
+      it.node = button;
+      button._box = {
+        geom: track._geom,
+        left: button.offsetLeft,
+        width: button.offsetWidth,
+      };
+    }
+    return layout;
+  }
   function homePreview(item, section) {
-    const shelves = one(".shelves", root),
-      preview = one("#preview", root);
-    if (!shelves || !preview) return;
-    const offset = section.parentNode === shelves ? section.offsetTop : 0;
+    const { shelves, preview } = homeLayout;
+    const offset = section._top;
+    if (section._count) {
+      assign(section._count, x + 1 + " / " + rows[y].length);
+      const photos = section._photos;
+      for (
+        let i = Math.max(0, x - 3);
+        i < Math.min(photos.length, x + 8);
+        i++
+      ) {
+        const photo = photos[i];
+        if (photo) {
+          photo.src = photo.dataset.photo;
+          photo.removeAttribute("data-photo");
+          photos[i] = null;
+        }
+      }
+    }
     if (shelves._shift !== offset) {
       shelves._shift = offset;
       shelves.style.transform = "translate3d(0," + -offset + "px,0)";
@@ -526,30 +706,31 @@
       preview.classList.remove("visible");
       return;
     }
-    const a = item.a,
-      src = a.banner || a.cover;
-    const heading = txt(one("h2", section));
-    const parts = [heading.toUpperCase()];
-    if (a.latest && !item.resume) parts.push("EP " + a.latest);
-    if (a.meta) parts.push(a.meta);
-    const subtitle = item.resume
-      ? "Episode " + a.ep + "   ·   " + fmt(a.time) + " / " + fmt(a.total)
-      : "";
-    const title =
-      '<div class="summary"><label>' +
-      esc(parts.join("   •   ")) +
-      "</label><h1>" +
-      esc(a.title) +
-      "</h1>" +
-      (subtitle ? "<p>" + esc(subtitle) + "</p>" : "") +
-      '<div class="hints"><kbd>OK</kbd> ' +
-      (item.resume ? "Resume" : "Details") +
-      "<em></em> " +
-      (savedItem(a) ? "In My List" : "Save to My List") +
-      "</div></div>";
+    const previewIndex = x;
     previewTimer = setTimeout(
       () => {
-        if (mode !== "home" || loading) return;
+        if (mode !== "home" || loading || previewIndex !== x) return;
+        const a = item.a,
+          src = a.banner || a.cover;
+        const heading = section._heading;
+        const parts = [heading.toUpperCase()];
+        if (a.latest && !item.resume) parts.push("EP " + a.latest);
+        if (a.meta) parts.push(a.meta);
+        const subtitle = item.resume
+          ? "Episode " + a.ep + "   ·   " + fmt(a.time) + " / " + fmt(a.total)
+          : "";
+        const title =
+          '<div class="summary"><label>' +
+          esc(parts.join("   •   ")) +
+          "</label><h1>" +
+          esc(a.title) +
+          "</h1>" +
+          (subtitle ? "<p>" + esc(subtitle) + "</p>" : "") +
+          '<div class="hints"><kbd>OK</kbd> ' +
+          (item.resume ? "Resume" : "Details") +
+          "<em></em> " +
+          (savedItem(a) ? "In My List" : "Save to My List") +
+          "</div></div>";
         preview.innerHTML =
           '<div class="scene">' +
           (src ? '<img decoding="async" src="' + esc(src) + '">' : "") +
@@ -557,7 +738,7 @@
           "</div>";
         preview.classList.add("visible");
       },
-      reduceMotion ? 0 : 110,
+      reduceMotion ? 0 : 145,
     );
   }
   let nextTicket = 0;
@@ -624,7 +805,11 @@
     if (!rows.length) return;
     y = Math.min(Math.max(r, 0), rows.length - 1);
     x = Math.min(Math.max(c, 0), rows[y].length - 1);
-    const b = one('[data-r="' + y + '"][data-c="' + x + '"]', root);
+    const it = rows[y][x];
+    const b =
+      it.node && it.node.isConnected
+        ? it.node
+        : (it.node = one('[data-r="' + y + '"][data-c="' + x + '"]', root));
     if (!b || b === lastButton) return;
     const item = rows[y][x],
       t = b.parentNode,
@@ -642,10 +827,12 @@
       if (selected) selected.textContent = item.a ? item.a.title : "";
       return;
     }
-    const episodeLabel = one("#episodeLabel", root);
+    if (homeLayout && innerWidth !== homeLayout.width)
+      homeLayout = measureHome();
+    const episodeLabel = mode === "player" && one("#episodeLabel", root);
     if (episodeLabel)
       episodeLabel.textContent = item.episodeTitle || "Episodes";
-    const selection = one("#selectedTitle", root);
+    const selection = !homeLayout && one("#selectedTitle", root);
     if (selection) {
       const hasTitle = !!item.a && (mode !== "home" || !one("#preview", root));
       selection.textContent = hasTitle ? item.a.title : "";
@@ -653,20 +840,30 @@
       selection.parentNode.classList.toggle("showTitle", hasTitle);
     }
     // Keep the next card visible at the right edge of a long row.
-    const width = t.clientWidth,
-      left = b.offsetLeft,
-      right = left + b.offsetWidth;
+    // Poster widths stay fixed across focus changes. Reuse the measured row geometry.
+    let geom = t._geom;
+    if (!geom || geom.viewport !== innerWidth) {
+      geom = t._geom = {
+        viewport: innerWidth,
+        width: t.clientWidth,
+        end: t.lastElementChild.offsetLeft + t.lastElementChild.offsetWidth,
+      };
+    }
+    if (!b._box || b._box.geom !== geom)
+      b._box = { geom, left: b.offsetLeft, width: b.offsetWidth };
+    const width = geom.width,
+      left = b._box.left,
+      right = left + b._box.width;
     let shift = t._shift || 0;
     if (item.a || right > shift + width || left < shift || x === 0) {
-      const max = Math.max(
-        0,
-        t.lastElementChild.offsetLeft + t.lastElementChild.offsetWidth - width,
-      );
+      const max = Math.max(0, geom.end - width);
       shift = Math.max(0, Math.min(max, left - width * 0.32));
-      t._shift = shift;
-      t.style.transform = "translate3d(" + -shift + "px,0,0)";
+      if (shift !== (t._shift || 0)) {
+        t._shift = shift;
+        t.style.transform = shift ? "translate3d(" + -shift + "px,0,0)" : "";
+      }
     }
-    if (mode === "home" && one("#preview", root)) {
+    if (homeLayout) {
       homePreview(item, sec);
       return;
     }
@@ -706,6 +903,7 @@
     clearTimeout(previewTimer);
     main.dataset.screen = mode;
     main.innerHTML = html;
+    homeLayout = mode === "home" ? measureHome() : null;
     focus(r, c);
   }
   function menu(title, lines, subtitle = "", kind = "menu") {
@@ -1124,8 +1322,14 @@
     return (
       '<div class="hero">' +
       (a.banner ? '<img src="' + esc(a.banner) + '">' : "") +
-      '<div class="copy"><label>' +
-      esc(a.meta) +
+      '<div class="copy"' +
+      (/^#[a-f0-9]{6}$/i.test(a.accent)
+        ? ' style="--accent:' + a.accent + '"'
+        : "") +
+      "><label>" +
+      (a.facts || a.meta.split("•"))
+        .map((t) => "<span>" + esc(t.trim()) + "</span>")
+        .join("") +
       "</label><h1>" +
       esc(a.title) +
       "</h1><p>" +
@@ -1146,6 +1350,16 @@
         url: id(a.pathname),
         banner: img(one("img", slide)),
         desc: txt(one('[class*="_description_"]', slide)),
+        accent: (one('[class*="_title_"]', slide) || slide).style
+          .getPropertyValue("--home-carousel-title-color")
+          .trim(),
+        facts: all('[class*="_fact_"]', slide).map((el) =>
+          el.getAttribute("aria-label")
+            ? txt(el) + " episodes"
+            : /^\d+$/.test(txt(el))
+              ? "★ " + txt(el) + "%"
+              : txt(el),
+        ),
         meta: ["SPOTLIGHT"]
           .concat(
             all('[class*="_fact_"]', slide)
@@ -1307,6 +1521,7 @@
   let advanced = false,
     panel = false,
     frame,
+    frameOrigin,
     status = {},
     ep,
     audio,
@@ -1314,51 +1529,161 @@
     lastStore = 0,
     initialized = false,
     wantsPlay = false,
-    playFallback,
     basicMode = false,
-    waitingSeek = 0;
+    connected = false,
+    frameTime = 0,
+    seekTimer,
+    seekTo = null,
+    sourceChange = 0,
+    resumeAt = 0,
+    lastProgress = 0,
+    lastFrameCount = -1,
+    stalled = false,
+    previousTime = 0,
+    loadedMenu = "",
+    lastIcon = "",
+    engine = "tv";
+  const selectLanguage = () => one('select[aria-label="Language"]');
+  const selectServer = () => one('select[aria-label="Server"]');
+  const selectedText = (s) =>
+    s && s.selectedIndex >= 0 ? txt(s.options[s.selectedIndex]) : "";
+  const serverName = () =>
+    selectedText(selectServer()).replace(/\s*·\s*dl\b/i, "") || "Default";
   function command(tvCommand, time) {
-    if (frame) frame.postMessage({ tvCommand, time }, embed);
+    if (!frame || !frameOrigin) return;
+    frame.postMessage({ tvCommand, time, engine }, frameOrigin);
   }
   function shortcut(code, name) {
-    const ev = new KeyboardEvent("keydown", {
-      bubbles: true,
-      cancelable: true,
-      key: name,
-      code: name === " " ? "Space" : name,
-      keyCode: code,
-      which: code,
-    });
-    document.body.dispatchEvent(ev);
+    document.body.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        bubbles: true,
+        cancelable: true,
+        key: name,
+        code: name === " " ? "Space" : name,
+        keyCode: code,
+        which: code,
+      }),
+    );
   }
   function fmt(n) {
     n = Math.max(0, Math.floor(n || 0));
-    return Math.floor(n / 60) + ":" + ("0" + (n % 60)).slice(-2);
+    return (
+      (n >= 3600
+        ? Math.floor(n / 3600) +
+          ":" +
+          ("0" + Math.floor((n % 3600) / 60)).slice(-2)
+        : Math.floor(n / 60)) +
+      ":" +
+      ("0" + (n % 60)).slice(-2)
+    );
   }
+  const icons = {
+    search: '<circle cx="10" cy="10" r="7"/><path d="M15 15l6 6"/>',
+    info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7v.5"/>',
+    play: '<path fill="currentColor" stroke="none" d="M6 3.5v17l14-8.5z"/>',
+    pause: '<path stroke-width="4" d="M7 4v16M17 4v16"/>',
+    list: '<path d="M8 6h13M8 12h13M8 18h13M3 6h.5M3 12h.5M3 18h.5"/>',
+    settings:
+      '<path d="M3 7h4m5 0h9M3 17h10m5 0h3"/><circle cx="9.5" cy="7" r="2.5"/><circle cx="15.5" cy="17" r="2.5"/>',
+    sound: '<path d="M3 9h4l5-4v14l-5-4H3zM16 9q3 3 0 6M19 6q6 6 0 12"/>',
+    mute: '<path d="M3 9h4l5-4v14l-5-4H3zM16 9l6 6m0-6l-6 6"/>',
+    prev: '<path d="M10 5l-7 7 7 7M21 5l-7 7 7 7"/>',
+    next: '<path d="M3 5l7 7-7 7m11-14l7 7-7 7"/>',
+  };
+  function icon(name) {
+    return (
+      '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
+      icons[name] +
+      "</svg>"
+    );
+  }
+  const assign = (el, value) => {
+    if (el && el.textContent !== value) el.textContent = value;
+  };
   function hud() {
     if (panel) return;
-    const p = one("#hud", root);
-    p.hidden = false;
+    const h = one("#hud", root);
+    if (!h) return;
+    h.hidden = basicMode;
     clearTimeout(hideTimer);
-    hideTimer = setTimeout(() => (p.hidden = true), 3600);
+    hideTimer = setTimeout(() => {
+      if (seekTo === null) h.hidden = true;
+    }, 3900);
     updateHUD();
   }
+  function trackName() {
+    const el = one('button[data-episode-number="' + CSS.escape(ep) + '"]');
+    return el && el.title ? el.title.replace(/^EP\s*[\d.]+\s*:?\s*/i, "") : "";
+  }
   function updateHUD() {
+    if (panel || one("#hud", root).hidden) return;
+    const at = seekTo !== null ? seekTo : status.time || 0,
+      total = status.total || 0,
+      ratio = total ? Math.max(0, Math.min(1, at / total)) : 0;
     const bar = one("#bar", root);
-    if (!bar) return;
-    bar.style.width =
-      (status.total ? (100 * status.time) / status.total : 0) + "%";
-    one("#clock", root).textContent = status.total
-      ? (status.paused ? "Paused   ·   " : "") +
-        fmt(status.time) +
-        "  /  " +
-        fmt(status.total)
-      : wantsPlay && !basicMode
-        ? "Starting episode…"
-        : "OK to play";
+    bar.style.transform = "scaleX(" + ratio + ")";
+    one("#buffer", root).style.transform =
+      "scaleX(" +
+      (total ? Math.min(1, (status.buffered || 0) / total) : 0) +
+      ")";
+    const thumb = one("#thumb", root);
+    thumb.style.left = 100 * ratio + "%";
+    const bubble = one("#target", root);
+    bubble.hidden = seekTo === null;
+    if (!bubble.hidden) {
+      assign(bubble, fmt(seekTo));
+      bubble.style.left = Math.max(4, Math.min(96, ratio * 100)) + "%";
+    }
+    assign(
+      one("#clock", root),
+      fmt(at) + "  /  " + (total ? fmt(total) : "–:––"),
+    );
+    const paused = status.paused !== false;
+    const transportIcon = paused ? "play" : "pause";
+    if (transportIcon !== lastIcon) {
+      one("#playGlyph", root).innerHTML = icon(transportIcon);
+      lastIcon = transportIcon;
+    }
+    assign(
+      one("#playState", root),
+      seekTo !== null
+        ? "Seeking"
+        : stalled
+          ? "Playback stalled"
+          : !initialized
+            ? wantsPlay
+              ? "Starting…"
+              : "Preparing…"
+            : status.buffering
+              ? "Buffering…"
+              : paused
+                ? "Play"
+                : "Pause",
+    );
+    assign(
+      one("#mediaInfo", root),
+      [
+        serverName(),
+        audio.toUpperCase(),
+        status.height ? status.height + "p" : "",
+        status.muted ? "Muted" : "",
+      ]
+        .filter(Boolean)
+        .join("   ·   "),
+    );
+    const title = trackName();
+    assign(one("#episodeTitle", root), "E" + ep + (title ? "   " + title : ""));
   }
   function record() {
-    if (!activeItem || !status.total || status.time < 2) return;
+    if (
+      !activeItem ||
+      !status.total ||
+      status.time < 2 ||
+      stalled ||
+      Math.abs(status.time - previousTime) < 1
+    )
+      return;
+    previousTime = status.time;
     const t = Object.assign({}, activeItem, {
       ep,
       audio,
@@ -1370,8 +1695,8 @@
   }
   function change(n, lang = audio) {
     if (!n) return;
-    put("playNext", true, sessionStorage);
     record();
+    put("playNext", true, sessionStorage);
     go(
       path + "?ep=" + encodeURIComponent(n) + "&audio=" + lang,
       null,
@@ -1384,28 +1709,20 @@
     );
   }
   function step(dir) {
-    let nodes = episodeNodes(),
-      i = nodes.findIndex((el) => el.dataset.episodeNumber === ep),
-      el = nodes[i + dir];
-    if (i >= 0 && !el) {
-      const ranges = all('select[class*="interval"] option'),
-        end =
-          ranges.length &&
-          Number(
-            txt(ranges[ranges.length - 1])
-              .split("-")
-              .pop(),
-          );
-      if (+ep + dir >= 1 && +ep + dir <= end) {
-        change(+ep + dir);
-        return;
-      }
-    }
-    if (i < 0 || !el) {
-      notice("No more episodes in this range");
-      return;
-    }
-    change(el.dataset.episodeNumber);
+    const nodes = episodeNodes(),
+      i = nodes.findIndex((el) => el.dataset.episodeNumber === ep);
+    if (i >= 0 && nodes[i + dir])
+      return change(nodes[i + dir].dataset.episodeNumber);
+    const ranges = all('select[class*="interval"] option'),
+      end =
+        ranges.length &&
+        Number(
+          txt(ranges[ranges.length - 1])
+            .split("-")
+            .pop(),
+        );
+    if (+ep + dir >= 1 && +ep + dir <= end) return change(+ep + dir);
+    notice("No available episode in that direction");
   }
   function closePanel() {
     panel = false;
@@ -1413,26 +1730,186 @@
     one("#panel", root).innerHTML = "";
     hud();
   }
+  function resetPlayback() {
+    frameTime = Date.now();
+    lastProgress = frameTime;
+    stalled = false;
+    lastFrameCount = -1;
+    initialized = connected = basicMode = false;
+    status = {};
+    previousTime = 0;
+    clearTimeout(seekTimer);
+    seekTo = null;
+  }
+  function selectSource(el, index) {
+    if (!el || !el.options[index] || el.options[index].disabled) return;
+    if (el.selectedIndex === index) return closePanel();
+    record();
+    const changingAudio = el === selectLanguage();
+    if (changingAudio) audio = el.options[index].value;
+    resumeAt = status.time || 0;
+    wantsPlay = true;
+    command("Pause");
+    resetPlayback();
+    sourceChange = Date.now();
+    engineRetry = false;
+    nextHello = 0;
+    el.selectedIndex = index;
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+    closePanel();
+    notice(
+      changingAudio
+        ? "Audio   ·   " + audio.toUpperCase()
+        : "Server   ·   " + txt(el.options[index]),
+    );
+  }
+  function sourceButtons(s) {
+    return s
+      ? Array.from(s.options)
+          .map((option, i) =>
+            btn(
+              (s.selectedIndex === i ? "✓  " : "") +
+                txt(option).replace(/\s*·\s*dl\b/i, ""),
+              () => selectSource(s, i),
+              s.selectedIndex === i ? "current" : "",
+            ),
+          )
+          .filter((_, i) => !s.options[i].disabled)
+      : [];
+  }
+  function diagnostics() {
+    const info = one("#diagnostics", root);
+    if (!info) return;
+    let text = basicMode
+      ? "Site controls active • TV playback data unavailable"
+      : !initialized
+        ? "Waiting for video…"
+        : [
+            status.provider === "video"
+              ? "Native video"
+              : status.provider === "hls"
+                ? "Web HLS"
+                : "Site player",
+            status.height ? status.width + " × " + status.height : "",
+            status.frames >= 0 ? status.frames + " frames" : "",
+            status.muted
+              ? "Muted"
+              : status.sound > 0
+                ? "Audio decoded"
+                : status.sound === 0
+                  ? "Waiting for audio"
+                  : "",
+            status.mediaError
+              ? "Media error " + status.mediaError
+              : stalled
+                ? "Stalled"
+                : status.buffering
+                  ? "Buffering"
+                  : status.paused
+                    ? "Paused"
+                    : "",
+          ]
+            .filter(Boolean)
+            .join("   ·   ");
+    assign(info, text);
+  }
   function controls(episodes = false) {
-    panel = true;
+    panel = episodes ? "episodes" : "sources";
     rows = [];
+    columns = [];
+    lastButton = null;
     one("#hud", root).hidden = true;
-    let nodes = episodeNodes(),
-      index = nodes.findIndex((e) => e.dataset.episodeNumber === ep);
-    const buttons = [
-      btn("‹  Previous", () => step(-1)),
-      btn("Next  ›", () => step(1)),
-      btn(audio === "sub" ? "Try dub" : "Try sub", () =>
-        change(ep, audio === "sub" ? "dub" : "sub"),
-      ),
-      btn("Captions", () => command("cc")),
-      btn("Auto next  ·  " + (prefs.next ? "On" : "Off"), () => {
-        prefs.next = !prefs.next;
-        put("prefs", prefs);
-        controls();
-        focus(0, 4);
-      }),
-    ];
+    const top =
+      '<div class="tray"><div class="trayHead"><h2>' +
+      (episodes ? "Episodes" : "Playback") +
+      "</h2><span>" +
+      esc(activeItem.title) +
+      " &nbsp; / &nbsp; E" +
+      esc(ep) +
+      "</span></div>";
+    if (!episodes) {
+      const languages = sourceButtons(selectLanguage()),
+        servers = sourceButtons(selectServer());
+      if (!languages.length)
+        languages.push(
+          btn(audio.toUpperCase(), () => notice("No other audio listed")),
+        );
+      if (!servers.length) servers.push(btn("Retry", () => change(ep)));
+      const actions = [
+        btn("Episodes", () => controls(true)),
+        btn("Captions", () => {
+          command("cc");
+          closePanel();
+        }),
+        btn("Auto next  " + (prefs.next ? "On" : "Off"), () => {
+          prefs.next = !prefs.next;
+          put("prefs", prefs);
+          controls();
+          focus(rows.length - 1, 2);
+        }),
+        btn("Restart", () => {
+          closePanel();
+          command("seek", 0);
+          command("Play");
+        }),
+        btn("Reload", () => change(ep)),
+      ];
+      if (status.muted)
+        actions.push(
+          btn("Unmute player", () => {
+            command("sound");
+            closePanel();
+          }),
+        );
+      const engines = [
+        btn(
+          "TV video",
+          () => setEngine("tv"),
+          engine === "tv" ? "current" : "",
+        ),
+        btn(
+          "Web player",
+          () => setEngine("web"),
+          engine === "web" ? "current" : "",
+        ),
+      ];
+      if (status.levels && status.levels.length > 1) {
+        engines.push(
+          btn("Auto quality", () => {
+            command("quality", -1);
+            closePanel();
+          }),
+        );
+        status.levels.forEach((h, i) => {
+          if (h)
+            engines.push(
+              btn(h + "p", () => {
+                command("quality", i);
+                closePanel();
+              }),
+            );
+        });
+      }
+      one("#panel", root).innerHTML =
+        top +
+        row(languages, "Audio") +
+        row(servers, "Server") +
+        row(engines, "Playback mode") +
+        row(actions, "", "tools") +
+        '<div id="diagnostics"></div></div>';
+      loadedMenu = menuSignature();
+      diagnostics();
+      focus(
+        1,
+        Math.max(
+          0,
+          servers.findIndex((b) => b.cls === "current"),
+        ),
+      );
+      return;
+    }
+    const nodes = episodeNodes(),
+      index = nodes.findIndex((el) => el.dataset.episodeNumber === ep);
     const select = one('select[class*="interval"]');
     const ranges =
       select && select.options.length > 1
@@ -1443,16 +1920,17 @@
                 select.selectedIndex = i;
                 select.dispatchEvent(new Event("change", { bubbles: true }));
                 setTimeout(() => {
-                  controls();
-                  focus(2, 0);
-                }, 160);
+                  if (panel === "episodes") {
+                    controls(true);
+                    focus(2, 0);
+                  }
+                }, 200);
               },
               opt.selected ? "current" : "",
             ),
           )
         : [];
-    const offset = ranges.length ? 2 : 1;
-    let lines = grid(
+    const lines = grid(
       nodes.map((el) =>
         Object.assign(
           btn(
@@ -1466,23 +1944,237 @@
       10,
     );
     one("#panel", root).innerHTML =
-      '<div class="tray"><label>' +
-      esc(activeItem.title) +
-      "</label>" +
-      row(buttons) +
+      top +
+      row([
+        btn("Previous", () => step(-1)),
+        btn("Next episode", () => step(1)),
+        btn("Audio & servers", () => controls()),
+      ]) +
       row(ranges) +
       '<h2 id="episodeLabel">Episodes</h2><div class="scroll">' +
       lines.map((l) => row(l)).join("") +
       "</div></div>";
     focus(
-      episodes && index >= 0 ? offset + Math.floor(index / 10) : 0,
-      episodes && index >= 0 ? index % 10 : 1,
+      index >= 0 ? (ranges.length ? 2 : 1) + Math.floor(index / 10) : 0,
+      index >= 0 ? index % 10 : 1,
     );
+  }
+  function menuSignature() {
+    return (
+      [selectLanguage(), selectServer()]
+        .map((el) => (el ? el.value + "|" + el.options.length : ""))
+        .join("/") +
+      ":" +
+      (status.levels || []).join(",")
+    );
+  }
+  function setEngine(next) {
+    if (next === engine) return closePanel();
+    if (next === "tv" && status.nativeAvailable === false)
+      return notice("Native HLS unavailable here. Try a different server.");
+    engine = next;
+    prefs.engine = next;
+    put("prefs", prefs);
+    change(ep);
+  }
+  let currentElement,
+    activeFrame,
+    nextHello = 0,
+    engineRetry = false;
+  function findFrame() {
+    const box = one("#player-container");
+    const el = box && one("strmcx-embed, iframe", box);
+    if (!el) return null;
+    if (el !== currentElement) {
+      if (currentElement) currentElement.removeAttribute("data-tv-video");
+      currentElement = el;
+      for (
+        let p = el.parentElement;
+        p && p !== document.documentElement;
+        p = p.parentElement
+      )
+        p.setAttribute("data-tv-wrap", "");
+      el.setAttribute("data-tv-video", "");
+    }
+    const iframe =
+      el.tagName === "IFRAME"
+        ? el
+        : el.shadowRoot && one("iframe", el.shadowRoot);
+    if (!iframe) return null;
+    if (iframe !== activeFrame) {
+      activeFrame = iframe;
+      iframe.style.cssText +=
+        ";background:transparent!important;border:0!important;width:100%!important;height:100%!important;transform:none!important";
+      iframe.addEventListener("load", () => {
+        if (iframe === activeFrame) {
+          connected = false;
+          nextHello = 0;
+        }
+      });
+    }
+    return iframe;
+  }
+  function connect() {
+    if (loading) return;
+    const now = Date.now();
+    if (now - sourceChange < 480) return;
+    const iframe = findFrame();
+    if (iframe && iframe.contentWindow) {
+      const dest = new URL(iframe.src || "about:blank", location.href).origin;
+      if (sources.includes(dest)) {
+        if (frame !== iframe.contentWindow || frameOrigin !== dest) {
+          frame = iframe.contentWindow;
+          frameOrigin = dest;
+          resetPlayback();
+          nextHello = 0;
+        }
+        if (!connected && now >= nextHello) {
+          command("hello");
+          nextHello = now + 700;
+        }
+      }
+    }
+    const lang = selectLanguage();
+    if (lang && lang.value) audio = lang.value;
+    if (
+      panel === "episodes" &&
+      !one("#panel .scroll button", root) &&
+      episodeNodes().length
+    )
+      controls(true);
+    if (panel === "sources" && menuSignature() !== loadedMenu) {
+      const r = y,
+        c = x;
+      controls();
+      focus(r, c);
+    }
+    if (!connected && now - frameTime > 5000 && !basicMode) {
+      basicMode = true;
+      one("#hud", root).hidden = true;
+      if (wantsPlay && !panel) {
+        wantsPlay = false;
+        shortcut(32, " ");
+      }
+      notice("Site controls active   ·   ↑ Audio & servers");
+    }
+    if (connected && !initialized && now - frameTime > 14500 && !stalled)
+      recover("The video did not start");
+    if (!connected && !frame && now - frameTime > 14000 && !panel && !stalled)
+      recover("Player unavailable");
+    if (
+      initialized &&
+      status.paused === false &&
+      !status.ended &&
+      !stalled &&
+      now - lastProgress > 8500
+    )
+      recover("Video stopped advancing");
+  }
+  function recover(reason) {
+    if (stalled || loading) return;
+    stalled = true;
+    if (
+      engine === "tv" &&
+      connected &&
+      !engineRetry &&
+      status.nativeAvailable !== false
+    ) {
+      wantsPlay = wantsPlay || status.paused === false;
+      engineRetry = true;
+      engine = "web";
+      resumeAt = status.time || resumeAt;
+      command("Pause");
+      resetPlayback();
+      nextHello = 0;
+      notice(reason + "   ·   Retrying with web player");
+      return;
+    }
+    if (!panel) controls();
+    diagnostics();
+    notice(reason + "   ·   Select a different server");
+  }
+  function receive(e) {
+    if (
+      e.origin !== frameOrigin ||
+      !frame ||
+      e.source !== frame ||
+      !e.data ||
+      !e.data.miruroTV ||
+      loading ||
+      Date.now() - sourceChange < 480
+    )
+      return;
+    const data = e.data.miruroTV;
+    if (data.key) return handle(data.key);
+    if (data.text) return notice(data.text);
+    if (data.playError) {
+      if (data.playError === "NotAllowedError") {
+        notice("Press OK to play");
+        wantsPlay = false;
+        return;
+      }
+      recover("Playback failed");
+      return;
+    }
+    if (data.bridge) {
+      connected = true;
+      basicMode = false;
+      return;
+    }
+    if (typeof data.time !== "number") return;
+    const oldTime = status.time || 0,
+      now = Date.now();
+    status = data;
+    connected = true;
+    basicMode = false;
+    if (data.mediaError && now - frameTime < 1600) return;
+    if (data.mediaError) {
+      recover("Media error " + data.mediaError);
+      return;
+    }
+    if (
+      data.paused ||
+      data.frames > lastFrameCount ||
+      ((!(data.frames >= 0) || (data.frames === 0 && data.sound > 0)) &&
+        data.time > oldTime + 0.05 &&
+        data.width > 0 &&
+        data.ready >= 2)
+    )
+      lastProgress = now;
+    lastFrameCount = data.frames;
+    if (!initialized && data.ready >= 2 && data.total > 0) {
+      initialized = true;
+      lastProgress = now;
+      const last = recent.find(
+        (t) => t.url === path && t.ep === ep && t.audio === audio,
+      );
+      const at = resumeAt || (last && last.time);
+      if (at > 5 && at < data.total - 20 && Math.abs(at - data.time) > 3) {
+        command("seek", at);
+        notice("Resuming at " + fmt(at));
+      }
+      resumeAt = 0;
+      if (panel === "episodes") command("Pause");
+      else if (wantsPlay) command("Play");
+      wantsPlay = false;
+      if (!panel) hud();
+    }
+    if (panel === "sources") diagnostics();
+    else if (!panel) updateHUD();
+    if (data.ended && prefs.next && !panel && !advanced) {
+      advanced = true;
+      step(1);
+    }
+    if (!data.paused && now - lastStore > 12000) {
+      record();
+      lastStore = now;
+    }
   }
   function player() {
     loading = false;
-    ep = new URLSearchParams(location.search).get("ep") || "1";
-    audio = new URLSearchParams(location.search).get("audio") || "sub";
+    ep = params.get("ep") || "1";
+    audio = params.get("audio") || "sub";
+    engine = prefs.engine || "tv";
     activeItem = get("item", {}, sessionStorage);
     activeItem.url = path;
     activeItem.title = txt(one("h1")) || activeItem.title || "Miruro";
@@ -1492,78 +2184,56 @@
       activeItem.banner;
     const style = document.createElement("style");
     style.textContent =
-      "html,body{overflow:hidden!important;background:black!important} body *:has(#player-container){transform:none!important;filter:none!important;contain:none!important;position:static!important} #player-container,#player-container>div:first-child,#player-container [data-theater-mode],#player-container strmcx-embed{position:fixed!important;top:0!important;left:0!important;bottom:0!important;right:0!important;width:100vw!important;height:100vh!important;max-height:none!important;max-width:none!important;z-index:2147483600!important;margin:0!important;padding:0!important;border-radius:0!important;background:#000} #player-container [role=toolbar]{display:none!important}";
+      "html,body{overflow:hidden!important;background:transparent!important} [data-tv-wrap]{background:transparent!important;transform:none!important;filter:none!important;contain:none!important;isolation:auto!important;clip-path:none!important;overflow:visible!important;position:static!important;opacity:1!important;animation:none!important} [data-tv-wrap]>:not([data-tv-wrap]):not([data-tv-video]){visibility:hidden!important} [data-tv-wrap]:before,[data-tv-wrap]:after{display:none!important} [data-tv-wrap]{mask:none!important;-webkit-mask:none!important;border-radius:0!important} #player-container[data-tv-wrap]{position:fixed!important;inset:0!important;width:100vw!important;height:100vh!important;max-height:none!important;max-width:none!important;z-index:1000!important;margin:0!important;padding:0!important} #player-container [data-tv-wrap]{display:block!important;width:100%!important;height:100%!important;max-height:none!important;max-width:none!important;margin:0!important;padding:0!important} [data-tv-video]{position:absolute!important;top:0!important;left:0!important;width:100vw!important;height:100vh!important;max-width:none!important;max-height:none!important;margin:0!important;padding:0!important;z-index:1000!important;background:transparent!important;border-radius:0!important;transform:none!important;filter:none!important;animation:none!important}";
     document.head.appendChild(style);
     main.innerHTML =
-      '<div id="hud"><label>EPISODE ' +
-      esc(ep) +
-      "   •   " +
-      esc(audio.toUpperCase()) +
-      "</label><h2>" +
+      '<div id="hud"><div class="now">' +
+      logo() +
+      '<span id="mediaInfo"></span></div><div class="deck"><div class="deckTitle"><h2>' +
       esc(activeItem.title) +
-      '</h2><div id="line"><i id="bar"></i></div><span id="clock"></span>OK   Play / pause　　 ‹  ›   Seek　　 ↓   Episodes & audio</div><div id="panel"></div>';
-    hud();
+      '</h2><span id="episodeTitle"></span></div><div id="line"><i id="buffer"></i><i id="bar"></i><b id="thumb"></b><strong id="target" hidden></strong></div><div class="deckControls"><span id="playGlyph"></span><b id="playState"></b><span class="stepIcon">' +
+      icon("prev") +
+      " 10s " +
+      icon("next") +
+      '</span><span id="clock"></span><span class="deckHint">' +
+      icon("settings") +
+      ' ↑ Audio & servers</span><span class="deckHint">' +
+      icon("list") +
+      ' ↓ Episodes</span></div></div></div><div id="panel"></div>';
     const open = get("episodes", false, sessionStorage);
     put("episodes", false, sessionStorage);
     wantsPlay = get("playNext", false, sessionStorage);
     put("playNext", false, sessionStorage);
+    frameTime = Date.now();
+    addEventListener("message", receive);
+    connect();
     if (open) controls(true);
-    setTimeout(() => {
-      if (!initialized) notice("Basic controls only • Player data unavailable");
-    }, 12000);
-    setInterval(() => {
-      let el = one("strmcx-embed"),
-        f = el && el.shadowRoot && one("iframe", el.shadowRoot);
-      if (f && frame !== f.contentWindow) {
-        frame = f.contentWindow;
-        initialized = false;
-      }
-      command("hello");
-      if (panel && !rows[1] && episodeNodes().length) controls(true);
-    }, 400);
-    addEventListener("message", (e) => {
-      if (
-        e.origin !== embed ||
-        !frame ||
-        e.source !== frame ||
-        !e.data ||
-        !e.data.miruroTV
-      )
-        return;
-      let data = e.data.miruroTV;
-      if (data.key) return handle(data.key);
-      if (data.text) return notice(data.text);
-      if (data.error) return notice("Press OK to play");
-      if (typeof data.time !== "number") return;
-      status = data;
-      updateHUD();
-      if (!initialized && status.ready >= 1) {
-        initialized = true;
-        clearTimeout(playFallback);
-        basicMode = false;
-        const last = recent.find(
-          (t) => t.url === path && t.ep === ep && t.audio === audio,
-        );
-        if (last && last.time > 5 && last.time < status.total - 20) {
-          command("seek", last.time);
-          notice("Resuming at " + fmt(last.time));
-        }
-        if (wantsPlay && !panel) command("Play");
-        if (open && panel) command("Pause");
-      }
-      if (status.ended && prefs.next && !panel && !advanced) {
-        advanced = true;
-        step(1);
-      }
-      if (Date.now() - lastStore > 4000) {
-        record();
-        lastStore = Date.now();
-      }
-    });
+    else hud();
+    const loop = () => {
+      connect();
+      setTimeout(loop, connected && initialized && !panel ? 1700 : 360);
+    };
+    setTimeout(loop, 350);
     addEventListener("pagehide", record);
   }
+  function flushSeek() {
+    clearTimeout(seekTimer);
+    if (seekTo !== null) {
+      command("seek", seekTo);
+      status.time = seekTo;
+      seekTo = null;
+      lastProgress = Date.now();
+      updateHUD();
+    }
+  }
   function transport(k) {
+    if (k === "Stop") {
+      if (panel) closePanel();
+      back();
+      return;
+    }
     if (k === "Down" || k === "Up") {
+      flushSeek();
       controls(k === "Down");
       return;
     }
@@ -1571,49 +2241,35 @@
       step(k === "Next" ? 1 : -1);
       return;
     }
-    if (k === "Stop") {
-      back();
-      return;
-    }
-    if (["Toggle", "Enter", "Pause", "Play"].includes(k)) {
-      if (initialized) command(k === "Enter" ? "Toggle" : k);
-      else if (basicMode) shortcut(32, " ");
-      else {
-        // Hold early OK presses until the media is ready. Only fall back to the
-        // site's keyboard shortcut if the player frame never reports status.
-        wantsPlay = k === "Play" || (k !== "Pause" && !wantsPlay);
-        clearTimeout(playFallback);
-        if (wantsPlay)
-          playFallback = setTimeout(() => {
-            if (
-              !initialized &&
-              status.ready === undefined &&
-              wantsPlay &&
-              !panel
-            ) {
-              basicMode = true;
-              shortcut(32, " ");
-            }
-          }, 3600);
+    if (["Toggle", "Enter", "Play", "Pause"].includes(k)) {
+      if (seekTo !== null && k === "Enter") {
+        flushSeek();
+        hud();
+        return;
       }
-    } else if (["Right", "Left", "Forward", "Rewind"].includes(k)) {
-      let dir = k === "Right" || k === "Forward" ? 1 : -1;
       if (initialized) {
-        waitingSeek = Math.max(
+        command(k === "Enter" ? "Toggle" : k);
+        lastProgress = Date.now();
+      } else if (basicMode) shortcut(32, " ");
+      else wantsPlay = k === "Play" || (k !== "Pause" && !wantsPlay);
+    } else if (["Right", "Left", "Forward", "Rewind"].includes(k)) {
+      const dir = k === "Right" || k === "Forward" ? 1 : -1;
+      if (initialized) {
+        seekTo = Math.max(
           0,
           Math.min(
             status.total || Infinity,
-            (status.time || 0) +
+            (seekTo === null ? status.time : seekTo) +
               dir * (k === "Forward" || k === "Rewind" ? 30 : 10),
           ),
         );
-        status.time = waitingSeek;
-        command("seek", waitingSeek);
-      } else shortcut(dir > 0 ? 39 : 37, dir > 0 ? "ArrowRight" : "ArrowLeft");
+        clearTimeout(seekTimer);
+        seekTimer = setTimeout(flushSeek, 360);
+      } else if (basicMode)
+        shortcut(dir > 0 ? 39 : 37, dir > 0 ? "ArrowRight" : "ArrowLeft");
     }
     hud();
   }
-
   function handle(k) {
     if (k === "Back") return back();
     if (loading) return;
@@ -1639,12 +2295,22 @@
       const r = y + (k === "Down" ? 1 : -1);
       if (!rows[r]) return;
       const keep = mode === "home" || mode === "detail" || r === 0 || y === 0;
-      focus(r, keep ? columns[r] || 0 : x);
+      focus(
+        r,
+        panel === "sources"
+          ? Math.max(
+              0,
+              rows[r].findIndex((it) => it.cls === "current"),
+            )
+          : keep
+            ? columns[r] || 0
+            : x,
+      );
     }
     if (mode === "player") return;
     if (k === "Green" && it.a) {
       toggle(it.a);
-      if (mode === "home") homePreview(it, lastButton.parentNode.parentNode);
+      if (homeLayout) homePreview(it, lastButton.parentNode.parentNode);
       if (mode === "library") {
         let r = y,
           c = x;
@@ -1656,6 +2322,7 @@
     if (k === "Blue") library();
     if (k === "Red") home();
   }
+  let repeating = false;
   addEventListener(
     "keydown",
     (e) => {
@@ -1688,7 +2355,14 @@
         return;
       e.preventDefault();
       e.stopImmediatePropagation();
-      if (!e.repeat || ["Left", "Right", "Up", "Down"].includes(k)) handle(k);
+      if (!e.repeat) return handle(k);
+      if (!repeating && ["Left", "Right", "Up", "Down"].includes(k)) {
+        repeating = true;
+        handle(k);
+        requestAnimationFrame(() => {
+          repeating = false;
+        });
+      }
     },
     true,
   );
@@ -1714,8 +2388,42 @@ small{position:absolute;left:.55vw;bottom:.55vw;padding:.24vw .55vw;border-radiu
 i{display:block;height:.36vw;background:var(--l)}.art i{position:absolute;bottom:0}
 .sheet p{margin-bottom:2vw;-webkit-line-clamp:12}.sheet button{min-width:6.5vw}#query{overflow:hidden}
 #toast{position:absolute;top:4vw;left:50%;transform:translateX(-50%);padding:1vw 2vw;background:#f8f8fc;color:#131119;border-radius:2vw}
-#hud,.tray{position:absolute;bottom:0;width:100%;padding:6vw 5vw 3vw;background:linear-gradient(transparent,#09090de8 40%,#08080b)}#hud h2,.tray label{white-space:nowrap;text-overflow:ellipsis;overflow:hidden;display:block}
-#line{background:#555560;margin:1vw 0}#clock{float:right}.tray h2{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.tray{background:#0d0c12f5;padding-top:2vw}.tray .scroll{padding:.4vw;height:16vw}.tray .scroll button{width:7.7vw}.tray label{margin-bottom:1vw}
+main.player{background:transparent;pointer-events:none}
+.now,.deck,.tray{position:absolute;left:0;right:0;padding-left:4.4vw;padding-right:4.4vw}
+.now,.deckControls,.deckControls span,.deckTitle,.trayHead{display:flex;align-items:center}
+.now{top:0;height:12vw;padding-bottom:4.4vw;justify-content:space-between;background:linear-gradient(180deg,#060609f0,transparent)}
+#mediaInfo{background:#101015d9;border:1px solid #ffffff36;font-size:1.21vw;padding:.5vw .9vw;border-radius:.52vw;white-space:pre}
+.deck{bottom:0;padding-top:10vw;padding-bottom:3.45vw;background:linear-gradient(transparent,#07070aa8 39%,#07070af5)}
+.deckTitle{align-items:baseline;white-space:nowrap;margin-bottom:3.45vw;text-shadow:0 2px 4px #0009}
+.deckTitle h2{font-weight:680;font-size:2.1vw;max-width:55vw;margin:0 1.2vw 0 0;overflow:hidden;text-overflow:ellipsis}
+#episodeTitle{color:#ebebf4;overflow:hidden;text-overflow:ellipsis;font-size:1.43vw;white-space:pre}
+#line{height:.42vw;position:relative;margin-bottom:1.9vw;border-radius:2vw;background:#ffffff40}
+#line i{position:absolute;top:0;left:0;width:100%;height:100%;border-radius:inherit;transform-origin:left;transform:scaleX(0)}
+#buffer{background:#ffffff4d}#bar{background:var(--l)}
+#thumb{position:absolute;top:50%;width:1.23vw;height:1.23vw;background:white;border-radius:50%;transform:translate(-50%,-50%);box-shadow:0 0 .5vw #0006}
+#target{position:absolute;bottom:1.1vw;transform:translateX(-50%);font-size:1.4vw;background:#efeefe;color:#14131b;letter-spacing:0;border-radius:.44vw;padding:.34vw .85vw}
+.deckControls{font-size:1.22vw;line-height:1.22}
+.deckControls svg{height:1.65vw;width:1.65vw;margin-right:.56vw}
+#playGlyph svg{height:2.02vw;width:2.02vw}
+#clock{white-space:pre;font-variant-numeric:tabular-nums;color:#f3f3fb;margin-right:auto}
+.stepIcon{margin:0 2vw;color:#e6e5ef}
+.stepIcon svg+svg{margin:0 0 0 .56vw}
+.deckHint{margin-left:2vw;font-weight:550}
+.deckHint svg{color:var(--l)}
+.tray{bottom:0;background:#101014fa;border-top:1px solid #ffffff27;padding-top:1.62vw;padding-bottom:2.25vw;pointer-events:auto}
+.trayHead{justify-content:space-between;padding-bottom:.98vw;border-bottom:1px solid #ffffff20;margin-bottom:1vw}
+.trayHead h2{margin:0;font-size:1.9vw}.trayHead span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:68vw;color:#c8c6d5}
+.tray section{padding:.38vw 0 .8vw}
+.tray section h2{font-size:1.07vw;text-transform:uppercase;letter-spacing:.085vw;margin:0 0 .71vw;color:#aba9b9}
+.tray button{font-size:1.28vw;min-width:7.2vw;margin-right:.86vw;padding:.75vw 1.28vw;border-radius:.55vw;background:#25252c;color:#f7f7fb}
+.tray .current{background:#34314d;color:#d9d4ff;box-shadow:inset 0 0 0 .1vw #a59bee}
+.tray button.focus{background:#f7f6ff;color:#100f19;box-shadow:0 0 0 .16vw #111016,0 0 0 .36vw var(--l);transform:none}
+.tray .tools{padding-top:1vw;margin-top:.5vw;border-top:1px solid #ffffff20}
+.tray .tools button{background:#1d1d24}
+.tray .tools button.focus{background:#f7f6ff}
+#diagnostics{color:#bfbecb;white-space:pre;margin-top:.5vw;min-height:1.5vw;font-size:1.09vw;font-variant-numeric:tabular-nums}
+#episodeLabel{height:2.22vw;font-size:1.45vw;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;margin:.8vw 0}
+.tray .scroll{padding:.45vw;height:15.5vw}.tray .scroll button{width:8.1vw}
 :host{-webkit-font-smoothing:antialiased}
 main:not(.player){background:linear-gradient(160deg,#171622 0%,#0a0a0e 46%)}
 header{background:linear-gradient(180deg,#101016 0%,#101016f8 100%);height:5.9vw;position:relative;z-index:2}
@@ -1803,9 +2511,55 @@ em{border-radius:50%;background:#60d299;width:.88vw;height:.88vw;margin:0 .52vw 
 #query{scrollbar-width:none}
 @media(prefers-reduced-motion:reduce){.scene img,.shelves,#preview,header .nav{animation:none;transition:none}}
 
+:host{--bg:#0e0e0f;--l:#b7b0fe}
+main:not(.player),main:not(.player) .scroll{background:#0e0e0f}
+header{height:5.9vw;border-bottom:1px solid #ffffff12;background:#0e0e0f}
+header .nav button{padding:.65vw 1.27vw;border-radius:.65vw;font-size:1.23vw}
+header .nav .focus{background:#e9e6ff;color:#121118;box-shadow:none}
+header .nav .findLink{display:flex;align-items:center;text-align:left;width:17vw;background:#19191b;box-shadow:inset 0 0 0 1px #ffffff23;color:#c0bfc6;font-weight:450;margin:0 1.1vw}
+header .nav .findLink.focus{background:white;color:#131317}
+.findLink svg,.copy button svg{height:1.34vw;width:1.34vw;vertical-align:middle;margin-right:.66vw}
+header .nav .activeTab{color:white;background:#252528}
+header .nav .activeTab.focus{color:#121118;background:#e9e6ff}
+header time{font-size:1.14vw;color:#b7b6be}
+[data-screen="home"] .stage{padding-top:.65vw}
+[data-screen="home"] .hero,[data-screen="detail"] .hero,#preview{margin:0 -1.65vw;border-radius:1.05vw;overflow:hidden;background:#16161a}
+[data-screen="home"] .hero{height:22.65vw}
+[data-screen="detail"] .hero{margin-top:.8vw;height:29.8vw}
+[data-screen="home"] .hero>img,[data-screen="detail"] .hero>img{width:100%;object-position:50% 44%}
+.hero:after{background:linear-gradient(0deg,#080809f7 0%,#09090ba3 27%,#09090b00 85%),linear-gradient(90deg,#09090b80,transparent 81%);box-shadow:inset 0 0 0 1px #ffffff0c;border-radius:inherit}
+.hero .copy{position:absolute;left:2.05vw;right:2.05vw;bottom:1.72vw;width:auto}
+.hero .copy h1{font-size:3.08vw;line-height:1.08;letter-spacing:-.1vw;margin:.62vw 0;font-weight:750;color:var(--accent,#fff);text-shadow:0 1px .48vw #0505087a}
+.hero .copy p{width:47vw;font-size:1.17vw;margin:0;color:#dbdbdf;line-height:1.43}
+.hero .copy label{display:flex;align-items:center;letter-spacing:0;white-space:normal}
+.copy label span{display:inline-block;color:#f5f4f7;background:#101016b8;padding:.37vw .63vw;margin-right:.5vw;border-radius:.45vw;font-size:1.08vw;font-weight:610;font-variant-numeric:tabular-nums}
+.copy section{position:absolute;bottom:0;right:0;padding:0}
+.copy .track{justify-content:flex-end}
+.copy button{display:flex;align-items:center;background:#0a0a0ce8;border-radius:3vw;box-shadow:inset 0 0 0 1px #ffffff3d;font-size:1.18vw;padding:1vw 1.34vw;margin:0 0 0 .9vw;color:#fafafa}
+.copy button.focus{background:#f7f6ff;color:#151419;box-shadow:0 0 0 .16vw #191722,0 0 0 .33vw #c4bbff;transform:none}
+.copy .primary:not(.focus){background:#292733;color:#fff}
+[data-screen="detail"] .hero .copy p{width:39vw}
+[data-screen="detail"] .hero .copy h1{max-width:75vw}
+#preview{top:.65vw;left:0;right:0}
+.scene:after{background:linear-gradient(90deg,#141416 35%,#141416e6 42%,transparent 83%),linear-gradient(0deg,#09090ba8,transparent 55%)}
+.summary{padding-left:2.3vw}
+.summary h1{font-size:3.06vw;letter-spacing:-.1vw}
+.summary label{font-size:1.1vw;font-weight:640;letter-spacing:.065vw}
+.shelves section{height:26.75vw;padding-top:.67vw}
+.shelfWindow{height:27vw}
+.shelves section h2{font-size:1.55vw;letter-spacing:-.025vw;margin:.55vw 0 1.03vw;display:flex;align-items:center;justify-content:space-between}
+.shelves section h2 span{color:#a19eae;font-size:1.05vw;font-weight:550;font-variant-numeric:tabular-nums}
+.art{border-radius:.76vw}
+.tile small{background:#121214e6;box-shadow:inset 0 0 0 1px #ffffff28;bottom:.6vw;left:.6vw;color:#fff;font-size:.95vw;letter-spacing:.02vw;border-radius:.4vw}
+.tile.focus{transform:scale(1.026)}
+.tile.focus .art{box-shadow:0 0 0 .17vw #0e0e0f,0 0 0 .36vw #c8c0ff}
+.tile b{margin-top:.58vw;font-size:1.17vw}
+.tile.focus b{font-weight:600}
+@media(prefers-reduced-motion:no-preference){.shelves,.track{transition-duration:.145s}.tile{transition-duration:.1s}.scene img{animation-duration:.15s}}
+
 `;
   setInterval(() => {
-    let t = root && one("time", root);
+    let t = root && !watch && one("time", root);
     if (t)
       t.textContent = new Date().toLocaleTimeString([], {
         hour: "numeric",
@@ -1822,6 +2576,14 @@ em{border-radius:50%;background:#60d299;width:.88vw;height:.88vw;margin:0 .52vw 
       "<style>" +
       css +
       '</style><main><div class="sheet"><strong>MIRURO</strong><p>Loading…</p></div></main><div id="toast" hidden></div>';
+    if (!watch) {
+      // Keep Miruro's layout and lazy loading active while avoiding a second painted UI.
+      const layer = document.createElement("style");
+      layer.textContent =
+        "html.mtv-browse body{visibility:hidden!important;pointer-events:none!important}html.mtv-browse body *{animation-play-state:paused!important;transition-duration:0s!important}";
+      document.documentElement.classList.add("mtv-browse");
+      (document.head || document.documentElement).appendChild(layer);
+    }
     main = one("main", root);
     main.classList.add("busy");
     root.addEventListener("click", (e) => {
