@@ -1,7 +1,7 @@
 // Miruro for TizenBrew. Uses the site's own player. No media URLs or account access.
 (function () {
   "use strict";
-  const BUILD = "1.3.0";
+  const BUILD = "1.3.1";
   const origin = "https://www.miruro.cx",
     embed = "https://strm.cx";
   const one = (s, el = document) => el.querySelector(s),
@@ -32,6 +32,196 @@
   };
   const key = (e) => keys[e.keyCode] || (e.key || "").replace("Arrow", "");
   const sources = [embed, "https://megaplay.buzz"];
+  if (window.__miruroSeen) return;
+  window.__miruroSeen = true;
+  // Some hosts ask a "not a robot" question that needs typing, which a TV remote
+  // cannot do. This only provides keys: the viewer reads the question, picks each
+  // digit and submits. Nothing here works out or fills in an answer.
+  let assistKey = null;
+  (function assist() {
+    const trusted = [origin].concat(sources).includes(location.origin);
+    let pad,
+      field,
+      question = "",
+      cells = [],
+      at = 0,
+      closed = null;
+    const tell = (active) => {
+      if (window !== top)
+        top.postMessage(
+          { miruroCheck: active ? location.host || "unknown" : "" },
+          origin,
+        );
+    };
+    // Our own full-screen layer hides Miruro's page, so visibility there proves nothing.
+    const shown = (el) => {
+      const r = el.getBoundingClientRect();
+      return (
+        r.width > 8 &&
+        r.height > 8 &&
+        (location.origin === origin ||
+          getComputedStyle(el).visibility !== "hidden")
+      );
+    };
+    function findField() {
+      for (const el of all("input")) {
+        if (!/^(text|number|tel|)$/.test(el.getAttribute("type") || ""))
+          continue;
+        if (el.disabled || el.readOnly || !shown(el)) continue;
+        for (
+          let box = el.parentElement, n = 0;
+          box && n < 8;
+          box = box.parentElement, n++
+        ) {
+          const text = box.textContent;
+          if (text.length > 4000) break;
+          if (/not a robot|are you (a )?human/i.test(text)) {
+            question = (box.innerText || text)
+              .replace(/\s+/g, " ")
+              .trim()
+              .slice(0, 260);
+            return el;
+          }
+        }
+      }
+      return null;
+    }
+    function setValue(value) {
+      Object.getOwnPropertyDescriptor(
+        HTMLInputElement.prototype,
+        "value",
+      ).set.call(field, value);
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+      field.dispatchEvent(new Event("change", { bubbles: true }));
+      one("#typed", pad.shadowRoot).textContent = value || "–";
+    }
+    function submit() {
+      const form = field.form;
+      let button =
+        form && one('button:not([type="button"]),input[type="submit"]', form);
+      for (
+        let box = field.parentElement, n = 0;
+        !button && box && n < 6;
+        box = box.parentElement, n++
+      )
+        button = one(
+          'button,input[type="submit"],input[type="button"],[role="button"]',
+          box,
+        );
+      if (button) button.click();
+      else if (form) form.requestSubmit ? form.requestSubmit() : form.submit();
+    }
+    function move(next) {
+      at = Math.max(0, Math.min(cells.length - 1, next));
+      cells.forEach((c, i) => c.classList.toggle("on", i === at));
+    }
+    function close() {
+      if (!pad) return;
+      pad.remove();
+      pad = field = null;
+      tell(false);
+    }
+    const labels = [
+      "1",
+      "2",
+      "3",
+      "4",
+      "5",
+      "6",
+      "7",
+      "8",
+      "9",
+      "Delete",
+      "0",
+      "Submit",
+      trusted ? "Hide keypad" : "Leave this page",
+    ];
+    function open(el) {
+      field = el;
+      pad = document.createElement("miruro-keys");
+      const r = pad.attachShadow({ mode: "open" });
+      r.innerHTML =
+        '<style>:host{all:initial;position:fixed;top:0;right:0;bottom:0;width:27vw;z-index:2147483647;background:#101014;color:#f7f7fb;font:500 1.3vw/1.4 Arial,sans-serif;padding:3vw 2vw;box-sizing:border-box}h2{font-size:1.7vw;margin:0 0 .8vw}p{margin:0 0 1vw;color:#c8c6d5;overflow-wrap:anywhere}#typed{font-size:2.4vw;background:#25252c;border-radius:.6vw;padding:.5vw 1vw;margin-bottom:1.2vw}div.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:.7vw}button{font:600 1.4vw Arial,sans-serif;color:inherit;background:#25252c;border:0;border-radius:.6vw;padding:1vw 0}button:last-child{grid-column:1/4}button.on{background:#f7f6ff;color:#100f19;box-shadow:0 0 0 .3vw #b7b0fe}</style><h2>Robot check</h2><p id="ask"></p><p id="who"></p><div id="typed">–</div><div class="grid"></div>';
+      one("#ask", r).textContent = question;
+      one("#who", r).textContent =
+        "Asked by " +
+        (location.host || "an unknown page") +
+        (trusted
+          ? ". Read the question, then enter your answer."
+          : ". This is not Miruro or its player, so it may be an ad.");
+      const g = one(".grid", r);
+      cells = labels.map((name) => {
+        const b = document.createElement("button");
+        b.textContent = name;
+        g.appendChild(b);
+        return b;
+      });
+      cells.forEach((b, i) =>
+        b.addEventListener("click", () => {
+          move(i);
+          press("Enter");
+        }),
+      );
+      document.documentElement.appendChild(pad);
+      move(trusted ? 4 : 12);
+      tell(true);
+    }
+    function press(k) {
+      if (k === "Left") move(at - 1);
+      else if (k === "Right") move(at + 1);
+      else if (k === "Up") move(at === 12 ? 10 : at - 3);
+      else if (k === "Down") move(at + 3);
+      else if (k === "Back") leave();
+      else if (k === "Enter") {
+        const name = labels[at];
+        if (name === "Delete") setValue(field.value.slice(0, -1));
+        else if (name === "Submit") submit();
+        else if (at === 12) leave();
+        else setValue(field.value + name);
+      }
+    }
+    function leave() {
+      if (window === top && !trusted) return location.replace(origin + "/");
+      closed = field;
+      close();
+    }
+    assistKey = (k) => {
+      if (!pad) return false;
+      press(k);
+      return true;
+    };
+    addEventListener(
+      "keydown",
+      (e) => {
+        if (!pad || !e.isTrusted) return;
+        const k = key(e);
+        if (!["Left", "Right", "Up", "Down", "Enter", "Back"].includes(k))
+          return;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        press(k);
+      },
+      true,
+    );
+    if (window !== top)
+      addEventListener("message", (e) => {
+        if (
+          e.source === top &&
+          e.origin === origin &&
+          e.data &&
+          e.data.miruroCheckKey
+        )
+          assistKey(String(e.data.miruroCheckKey));
+      });
+    setInterval(() => {
+      if (pad) {
+        if (!field.isConnected || !shown(field)) close();
+        return;
+      }
+      const el = findField();
+      if (el && el !== closed) open(el);
+    }, 900);
+  })();
   if (window !== top) {
     if (!sources.includes(location.origin) || window.__miruroBridge) return;
     window.__miruroBridge = true;
@@ -1720,6 +1910,8 @@
     stalled = false,
     nudged = false,
     blocked = false,
+    checkFrom = "",
+    checkFrame = null,
     switching = false,
     errorSince = 0,
     previousTime = 0,
@@ -1925,7 +2117,7 @@
     if (el && el.textContent !== value) el.textContent = value;
   };
   function hud() {
-    if (panel) return;
+    if (panel || checkFrom) return;
     const h = one("#hud", root);
     if (!h) return;
     h.hidden = false;
@@ -2137,7 +2329,8 @@
     one("#toast", root).hidden = true;
     refreshPickers();
   }
-  let runId = 0,
+  let lastCheck = "",
+    runId = 0,
     playing = false;
   function start(name) {
     begin(name);
@@ -2292,6 +2485,7 @@
           (siteEmbed() ? "yes" : "no") +
           "   events " +
           siteEvents +
+          (lastCheck ? "   robot check " + lastCheck : "") +
           (siteError ? "\n       " + siteError : ""),
         "",
         "VIDEO  " +
@@ -2599,6 +2793,7 @@
         if (iframe === activeFrame) {
           connected = false;
           nextHello = 0;
+          if (checkFrom) endCheck("");
         }
       });
     }
@@ -2647,6 +2842,10 @@
       focus(r, c);
     }
     if (panel) diagnostics();
+    if (checkFrom) {
+      lastSign = lastProgress = frameTime = now;
+      return;
+    }
     if (switching || stalled) return;
     if (!connected && !basicMode && now - frameTime > 4500 && siteEmbed()) {
       // The bridge never answered. The site's own element can still play.
@@ -2681,6 +2880,30 @@
       command("seek", (status.time || 0) + 0.3);
       command("Play");
     } else if (now - lastProgress > 20000) fail("Video stopped advancing");
+  }
+  // The pad lives in the frame that asks. Hand it the remote until it is done.
+  function robotCheck(e) {
+    if (!e.data || typeof e.data.miruroCheck !== "string" || !activeFrame)
+      return;
+    let w = e.source;
+    while (w && w !== activeFrame.contentWindow && w !== top) w = w.parent;
+    if (!w || w === top) return;
+    endCheck(e.data.miruroCheck.slice(0, 80), e.source);
+  }
+  function endCheck(host, source = null) {
+    const was = checkFrom;
+    checkFrom = host;
+    checkFrame = source;
+    if (host) {
+      lastCheck = host;
+      if (panel) closePanel();
+      one("#hud", root).hidden = true;
+      focusPlayer();
+    } else if (was) {
+      stalled = false;
+      wantsPlay = true;
+      startRun();
+    }
   }
   function receive(e) {
     if (
@@ -2844,6 +3067,7 @@
     // Choosing an episode is the request to play it. There is no second gate.
     wantsPlay = !open;
     put("playNext", false, sessionStorage);
+    addEventListener("message", robotCheck);
     addEventListener("message", receive);
     for (const name of ["state-change", "time-update", "ended", "error"])
       document.addEventListener("strmcx-" + name, siteEvent);
@@ -2912,6 +3136,10 @@
     hud();
   }
   function handle(k) {
+    if (checkFrom && checkFrame) {
+      checkFrame.postMessage({ miruroCheckKey: k }, "*");
+      return;
+    }
     if (k === "Back") return back();
     if (loading) return;
     if (mode === "keyboard") {
