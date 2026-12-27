@@ -1,7 +1,7 @@
 {
   "name": "miruro-tizen",
   "appName": "Miruro",
-  "version": "1.3.1",
+  "version": "1.3.2",
   "description": "Unofficial TV interface for Miruro with remote navigation, a local library and playback controls.",
   "packageType": "mods",
   "websiteURL": "https://www.miruro.cx/",

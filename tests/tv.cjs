@@ -37,12 +37,36 @@ const out = process.env.OUT || ".";
         throw new DOMException("refused", "NotSupportedError");
       };
     });
+  if (scenario !== "nopicture" && scenario !== "native")
+    await p.addInitScript(() => {
+      if (
+        location.host.includes("miruro") &&
+        !localStorage.getItem("mtv1.prefs")
+      )
+        localStorage.setItem(
+          "mtv1.prefs",
+          JSON.stringify({
+            audio: "sub",
+            next: false,
+            seen: { web: true, native: true },
+          }),
+        );
+    });
+  // Buffers normally, but playback never begins.
+  if (scenario === "stuck")
+    await p.addInitScript(() => {
+      HTMLMediaElement.prototype.play = () => new Promise(() => {});
+    });
   if (scenario === "native")
     await p.addInitScript(() => {
       if (location.host.includes("miruro"))
         localStorage.setItem(
           "mtv1.prefs",
-          JSON.stringify({ audio: "sub", mode: "native" }),
+          JSON.stringify({
+            audio: "sub",
+            mode: "native",
+            seen: { web: true, native: true },
+          }),
         );
     });
   p.on("framenavigated", (f) => {
@@ -122,7 +146,46 @@ const out = process.env.OUT || ".";
     waitUntil: "domcontentloaded",
     timeout: 90000,
   });
-  if (scenario === "broken") {
+  if (scenario === "stuck") {
+    await p.waitForTimeout(9000);
+    await show("stuck");
+    await shot("play");
+  }
+  if (scenario === "nopicture") {
+    await until(
+      "asks about the picture",
+      (m, u) => /Can you see/.test(u.panel),
+      30000,
+    );
+    await p.waitForTimeout(400);
+    await show("ask");
+    await shot("ask");
+    await press("ArrowRight", "Enter");
+    await until(
+      "No picture switches to the TV decoder",
+      (m) => plays(m) && m.prov === "video",
+      30000,
+    );
+    await until(
+      "asks again for that mode",
+      (m, u) => /Can you see/.test(u.panel),
+      20000,
+    );
+    await press("Enter");
+    await p.waitForTimeout(500);
+    await p.reload({ waitUntil: "domcontentloaded" });
+    await until(
+      "remembers the working mode",
+      (m) => plays(m) && m.prov === "video",
+      30000,
+    );
+    await p.waitForTimeout(8000);
+    console.log(
+      /Can you see/.test((await ui()).panel)
+        ? "FAIL asks again"
+        : "OK   does not ask again",
+    );
+  } else if (/broken|stuck/.test(scenario)) {
     await until(
       "diagnostics open by themselves",
       (m, u) => /ATTEMPTS/.test(u.panel),

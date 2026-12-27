@@ -11,9 +11,9 @@ An unofficial remote-first client for Samsung TVs running TizenBrew. It uses Mir
 
 This is a TizenBrew site modification like TizenTube. The ZIP is a source backup. It cannot be installed as a WGT. No computer needs to stay running. The installed module uses the TV's internet connection.
 
-## Update to 1.3.1
+## Update to 1.3.2
 
-Fully close and reopen TizenBrew and check the version beside Miruro. If you installed a pinned name such as `loudensachs/miruro-tizen@v1.2.0`, remove that entry in Module Manager and add `loudensachs/miruro-tizen@v1.3.1`.
+Fully close and reopen TizenBrew and check the version beside Miruro. If you installed a pinned name such as `loudensachs/miruro-tizen@v1.2.0`, remove that entry in Module Manager and add `loudensachs/miruro-tizen@v1.3.2`.
 
 ### Playback in 1.3.0
 
@@ -24,7 +24,13 @@ Fully close and reopen TizenBrew and check the version beside Miruro. If you ins
 
 ### If playback fails
 
+On a TV the module asks once per playback mode whether you can see and hear the video. **No picture** or **No sound** tries the next mode.
+
 The diagnostics screen opens by itself after the automatic attempts, usually within about a minute. To open it sooner, press **Up**, go to the bottom row and select **Diagnostics**. One photo of that screen shows the TV software version, codec support, every attempt and the player's own events. It contains no links, cookies or account data. **Site controls** on that screen shows or hides the original player interface.
+
+### Ads that take over the screen
+
+The site and its player load ad scripts. A TV has no tabs, so their popups would replace the app. The module refuses popups and jumps to other sites, and returns to the episode if one still gets through. It does not remove ads inside the page.
 
 ### Robot checks
 

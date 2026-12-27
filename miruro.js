@@ -1,7 +1,7 @@
 // Miruro for TizenBrew. Uses the site's own player. No media URLs or account access.
 (function () {
   "use strict";
-  const BUILD = "1.3.1";
+  const BUILD = "1.3.2";
   const origin = "https://www.miruro.cx",
     embed = "https://strm.cx";
   const one = (s, el = document) => el.querySelector(s),
@@ -34,6 +34,73 @@
   const sources = [embed, "https://megaplay.buzz"];
   if (window.__miruroSeen) return;
   window.__miruroSeen = true;
+  // A TV has no tabs, so an ad popup replaces the app and leaves no way back.
+  // Refuse popups and jumps to other sites, and return if one still gets through.
+  let blockedJumps = 0;
+  (function guard() {
+    const local = /^(localhost|127\.|\[::1\])/.test(location.host),
+      web = /^https?:$/.test(location.protocol),
+      home = (host) => /(^|\.)miruro\.[a-z]+$/.test(host);
+    if (window === top && web && !local && !home(location.hostname)) {
+      location.replace(origin + "/#mtv-return");
+      return;
+    }
+    const refuse = () => {
+      blockedJumps++;
+      return null;
+    };
+    const outside = (url) => {
+      try {
+        const u = new URL(url, location.href);
+        return /^https?:$/.test(u.protocol) && !home(u.hostname);
+      } catch (_) {
+        return false;
+      }
+    };
+    try {
+      window.open = refuse;
+    } catch (_) {}
+    try {
+      // Ad scripts also borrow a clean open() from a throwaway blank frame.
+      const d = Object.getOwnPropertyDescriptor(
+        HTMLIFrameElement.prototype,
+        "contentWindow",
+      );
+      Object.defineProperty(HTMLIFrameElement.prototype, "contentWindow", {
+        configurable: true,
+        enumerable: d.enumerable,
+        get() {
+          const w = d.get.call(this);
+          try {
+            if (w && w.location.href === "about:blank") w.open = refuse;
+          } catch (_) {}
+          return w;
+        },
+      });
+    } catch (_) {}
+    addEventListener(
+      "click",
+      (e) => {
+        const a = e.composedPath().find((n) => n.tagName === "A" && n.href);
+        if (!a || !outside(a.href)) return;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        refuse();
+      },
+      true,
+    );
+    const click = HTMLAnchorElement.prototype.click;
+    HTMLAnchorElement.prototype.click = function () {
+      // Links that are not in the page never reach the listener above.
+      return this.href && outside(this.href) ? void refuse() : click.call(this);
+    };
+    if (window === top && window.navigation && navigation.addEventListener)
+      navigation.addEventListener("navigate", (e) => {
+        if (!e.cancelable || !outside(e.destination.url)) return;
+        e.preventDefault();
+        refuse();
+      });
+  })();
   // Some hosts ask a "not a robot" question that needs typing, which a TV remote
   // cannot do. This only provides keys: the viewer reads the question, picks each
   // digit and submits. Nothing here works out or fills in an answer.
@@ -241,6 +308,8 @@
       codecs = [],
       raw = false,
       plays = 0,
+      presented = -1,
+      watched = null,
       display;
     const send = (payload) => {
       payload.attempt = attempt;
@@ -365,7 +434,7 @@
         display = document.createElement("style");
         // Leave the player's captions, subtitle renderer and skip controls intact.
         display.textContent =
-          "html,body,main,strmcx-player,media-player,media-provider,video{background:transparent!important;border-radius:0!important;box-shadow:none!important}media-player,media-provider,video{filter:none!important;transform:none!important}video{object-fit:contain!important}media-controls,.vds-gestures,.vds-controls,.vds-scrim,.vds-buffering-indicator,.strmcx-idle-play,.strmcx-speed-indicator,.vds-announcer,.strmcx-status{display:none!important}html.mtv-started .strmcx-idle-poster,html.mtv-started media-poster{display:none!important}";
+          "html,body{background:#000!important}main,strmcx-player,media-player,media-provider,video{background:transparent!important;border-radius:0!important;box-shadow:none!important}media-player,media-provider,video{filter:none!important;transform:none!important}video{object-fit:contain!important}media-controls,.vds-gestures,.vds-controls,.vds-scrim,.vds-buffering-indicator,.strmcx-idle-play,.strmcx-speed-indicator,.vds-announcer,.strmcx-status{display:none!important}html.mtv-started .strmcx-idle-poster,html.mtv-started media-poster{display:none!important}";
       }
       const home = document.head || document.documentElement;
       if (!display.isConnected && home) home.appendChild(display);
@@ -409,8 +478,22 @@
           },
         );
     }
+    // Counts pictures handed to the screen, which decoding alone does not prove.
+    function watchFrames() {
+      const v = video();
+      if (!v || v === watched || !v.requestVideoFrameCallback) return;
+      watched = v;
+      presented = 0;
+      const next = () => {
+        if (v !== watched) return;
+        presented++;
+        v.requestVideoFrameCallback(next);
+      };
+      v.requestVideoFrameCallback(next);
+    }
     function report(force) {
       if (!connected) return;
+      watchFrames();
       skin();
       applyEngine();
       kick(false);
@@ -426,6 +509,7 @@
         codecs,
         plays,
         nativeAvailable: !!nativeHls(),
+        jumps: blockedJumps,
         trace: trace.slice(-26),
       };
       if (!v) return send(base);
@@ -456,6 +540,7 @@
           stale: stale(),
           buffered,
           frames,
+          presented,
           dropped,
           width: v.videoWidth,
           height: v.videoHeight,
@@ -591,6 +676,19 @@
     recent = get("recent", []),
     prefs = get("prefs", { audio: "sub", next: false }),
     stack = get("stack", [], sessionStorage);
+  if (location.hash === "#mtv-return") {
+    // An ad pulled us away. Go back to the episode, but not in an endless loop.
+    const last = get("inPlayer", "", sessionStorage),
+      times = get("returns", [], sessionStorage).filter(
+        (t) => Date.now() - t < 120000,
+      );
+    history.replaceState(history.state, "", location.pathname);
+    if (/^\/watch\//.test(last) && times.length < 3) {
+      put("returns", times.concat(Date.now()), sessionStorage);
+      location.replace(last);
+      return;
+    }
+  }
   let path = location.pathname,
     watch = path.startsWith("/watch/"),
     info = path.startsWith("/info/"),
@@ -697,6 +795,7 @@
   function go(url, target, item) {
     if (!/^\/(watch\/|info\/|search\?|$)/.test(url)) return;
     stopLookup();
+    put("inPlayer", null, sessionStorage);
     put("stack", stack.slice(-25), sessionStorage);
     if (watch || url.startsWith("/watch/")) {
       put("restore", target || null, sessionStorage);
@@ -1963,7 +2062,7 @@
     );
   }
   async function openList(el) {
-    if (el.getAttribute("aria-expanded") !== "true") el.click();
+    if (el.getAttribute("aria-expanded") !== "true") tap(el);
     for (let i = 0; i < 30; i++) {
       const list = listFor(el);
       if (list && one('[role="option"]', list))
@@ -1974,6 +2073,14 @@
   }
   const usable = (el) =>
     !el.disabled && el.getAttribute("aria-disabled") !== "true";
+  // React listens inside <body>. Stopping there hides our click from page-wide
+  // listeners that treat any click as a cue to open an ad.
+  function tap(el) {
+    const stop = (e) => e.stopPropagation();
+    document.body.addEventListener("click", stop, { once: true });
+    el.click();
+    document.body.removeEventListener("click", stop);
+  }
   function queuePicker(job) {
     pickerQueue = pickerQueue.then(job).catch(() => null);
     return pickerQueue;
@@ -2001,7 +2108,7 @@
           on: usable(o),
         }))
         .filter((o) => o.on);
-      if (el.getAttribute("aria-expanded") === "true") el.click();
+      if (el.getAttribute("aria-expanded") === "true") tap(el);
       return pickers[label];
     });
   }
@@ -2022,10 +2129,10 @@
           ) ||
             options.find((o) => tidy(leaves(o)) === option.name));
         if (!hit || !usable(hit)) {
-          if (el.getAttribute("aria-expanded") === "true") el.click();
+          if (el.getAttribute("aria-expanded") === "true") tap(el);
           return false;
         }
-        hit.click();
+        tap(hit);
       }
       pickers[label].forEach((o) => (o.current = o.index === option.index));
       return true;
@@ -2131,6 +2238,25 @@
     const el = one('button[data-episode-number="' + CSS.escape(ep) + '"]');
     return el && el.title ? el.title.replace(/^EP\s*[\d.]+\s*:?\s*/i, "") : "";
   }
+  function stateCode() {
+    const s = status;
+    return (
+      BUILD +
+      (engine === "native" ? " tv" : " web") +
+      " r" +
+      (s.ready === undefined ? "?" : s.ready) +
+      (s.paused === false ? " run" : " idle") +
+      " t" +
+      (s.time || 0).toFixed(1) +
+      " b" +
+      Math.round(s.buffered || 0) +
+      " f" +
+      (s.frames === undefined ? "?" : s.frames) +
+      "/" +
+      (s.presented === undefined ? "?" : s.presented) +
+      (s.lastError ? " E" : "")
+    );
+  }
   function updateHUD() {
     if (panel || one("#hud", root).hidden) return;
     const at = seekTo !== null ? seekTo : status.time || 0,
@@ -2185,6 +2311,10 @@
         audio.toUpperCase(),
         status.height ? status.height + "p" : "",
         status.muted ? "Muted" : "",
+        // Readable in a photo of a stuck screen, without opening any menu.
+        !playing && wantsPlay && Date.now() - frameTime > 5000
+          ? stateCode()
+          : "",
       ]
         .filter(Boolean)
         .join("   ·   "),
@@ -2254,6 +2384,7 @@
     signature = "";
     advances = errorSince = 0;
     initialized = playing = connected = basicMode = false;
+    asked = false;
     status = {};
     previousTime = 0;
     nextHello = 0;
@@ -2330,6 +2461,8 @@
     refreshPickers();
   }
   let lastCheck = "",
+    asked = false,
+    playingSince = 0,
     runId = 0,
     playing = false;
   function start(name) {
@@ -2450,7 +2583,11 @@
   }
   function diagnostics() {
     const line = one("#diagnostics", root);
-    if (line) assign(line, mediaSummary());
+    if (line)
+      assign(
+        line,
+        mediaSummary() + (panel === "picture" ? "   ·   " + stateCode() : ""),
+      );
     const left = one("#diagLeft", root),
       right = one("#diagRight", root);
     if (!left || !right) return;
@@ -2485,6 +2622,8 @@
           (siteEmbed() ? "yes" : "no") +
           "   events " +
           siteEvents +
+          "   ads blocked " +
+          (blockedJumps + (s.jumps || 0)) +
           (lastCheck ? "   robot check " + lastCheck : "") +
           (siteError ? "\n       " + siteError : ""),
         "",
@@ -2516,6 +2655,8 @@
           (s.box || "?") +
           "   frames " +
           (s.frames === undefined ? "?" : s.frames) +
+          "   shown " +
+          (s.presented === undefined ? "?" : s.presented) +
           "   dropped " +
           (s.dropped || 0),
         "sound  bytes " +
@@ -2739,6 +2880,46 @@
       index >= 0 ? index % 10 : 1,
     );
   }
+  // A TV can run the video clock with nothing on screen, and its frame counters
+  // cannot be trusted either way. Ask the viewer once for each playback mode.
+  const isTV = /tizen|smart-tv/i.test(navigator.userAgent);
+  function askPicture() {
+    const mode_ = engine;
+    asked = true;
+    panel = "picture";
+    rows = [];
+    columns = [];
+    lastButton = null;
+    one("#hud", root).hidden = true;
+    one("#panel", root).innerHTML =
+      '<div class="tray"><div class="trayHead"><h2>Can you see and hear the video?</h2><span>' +
+      esc(engineLabel(mode_)) +
+      "</span></div>" +
+      row([
+        btn("Yes, it works", () => {
+          prefs.seen = Object.assign({}, prefs.seen, { [mode_]: true });
+          prefs.works = mode_;
+          put("prefs", prefs);
+          closePanel();
+        }),
+        btn("No picture", () => rejectPicture("No picture")),
+        btn("No sound", () => rejectPicture("No sound")),
+      ]) +
+      '<div id="diagnostics"></div></div>';
+    diagnostics();
+    focus(0, 0);
+  }
+  function rejectPicture(reason) {
+    const last = attempts[attempts.length - 1];
+    if (last) last.done = false;
+    if (prefs.works === engine) {
+      delete prefs.works;
+      put("prefs", prefs);
+    }
+    reason += " (" + stateCode() + ")";
+    closePanel();
+    fail(reason);
+  }
   function menuSignature() {
     return (
       ["Language", "Server"]
@@ -2861,7 +3042,10 @@
         return fail(status.lastError || "Media error " + status.mediaError);
       if (siteError && now - frameTime > 2500 && !status.ready)
         return fail(siteError);
-      if (now - lastSign > 14000 || now - frameTime > 40000)
+      if (
+        now - lastSign > (status.ready >= 3 ? 8000 : 14000) ||
+        now - frameTime > 32000
+      )
         fail(
           !frame && !basicMode
             ? "The site did not load a player"
@@ -2871,6 +3055,14 @@
         );
       return;
     }
+    if (
+      isTV &&
+      !asked &&
+      !panel &&
+      now - playingSince > 6000 &&
+      !(prefs.seen && prefs.seen[engine])
+    )
+      askPicture();
     if (status.paused !== false || status.ended) {
       lastProgress = now;
       return;
@@ -2950,7 +3142,7 @@
       data.provider,
       data.ready,
       data.codecs,
-      Math.floor(data.buffered || 0),
+      Math.min(12, Math.floor(data.buffered || 0)),
     ].join();
     if (sign !== signature) {
       signature = sign;
@@ -2971,6 +3163,7 @@
       (basicMode || data.width > 0 || data.frames > 0)
     ) {
       playing = true;
+      playingSince = now;
       lastProgress = now;
       note("PLAYED");
       if (!basicMode && prefs.works !== engine) {
@@ -3046,7 +3239,7 @@
       activeItem.banner;
     const style = document.createElement("style");
     style.textContent =
-      "[data-base-ui-portal]{opacity:0!important;pointer-events:none!important}html,body{overflow:hidden!important;background:transparent!important} [data-tv-wrap]{background:transparent!important;transform:none!important;filter:none!important;contain:none!important;isolation:auto!important;clip-path:none!important;overflow:visible!important;position:static!important;opacity:1!important;animation:none!important} [data-tv-wrap]>:not([data-tv-wrap]):not([data-tv-video]){visibility:hidden!important} [data-tv-wrap]:before,[data-tv-wrap]:after{display:none!important} [data-tv-wrap]{mask:none!important;-webkit-mask:none!important;border-radius:0!important} #player-container[data-tv-wrap]{position:fixed!important;inset:0!important;width:100vw!important;height:100vh!important;max-height:none!important;max-width:none!important;z-index:1000!important;margin:0!important;padding:0!important} #player-container [data-tv-wrap]{display:block!important;width:100%!important;height:100%!important;max-height:none!important;max-width:none!important;margin:0!important;padding:0!important} [data-tv-video]{position:absolute!important;top:0!important;left:0!important;width:100vw!important;height:100vh!important;max-width:none!important;max-height:none!important;margin:0!important;padding:0!important;z-index:1000!important;background:transparent!important;border-radius:0!important;transform:none!important;filter:none!important;animation:none!important}";
+      "[data-base-ui-portal]{opacity:0!important;pointer-events:none!important}html,body{overflow:hidden!important;background:#000!important} [data-tv-wrap]{background:transparent!important;transform:none!important;filter:none!important;contain:none!important;isolation:auto!important;clip-path:none!important;overflow:visible!important;position:static!important;opacity:1!important;animation:none!important} [data-tv-wrap]>:not([data-tv-wrap]):not([data-tv-video]){visibility:hidden!important} [data-tv-wrap]:before,[data-tv-wrap]:after{display:none!important} [data-tv-wrap]{mask:none!important;-webkit-mask:none!important;border-radius:0!important} #player-container[data-tv-wrap]{position:fixed!important;inset:0!important;width:100vw!important;height:100vh!important;max-height:none!important;max-width:none!important;z-index:1000!important;margin:0!important;padding:0!important} #player-container [data-tv-wrap]{display:block!important;width:100%!important;height:100%!important;max-height:none!important;max-width:none!important;margin:0!important;padding:0!important} [data-tv-video]{position:absolute!important;top:0!important;left:0!important;width:100vw!important;height:100vh!important;max-width:none!important;max-height:none!important;margin:0!important;padding:0!important;z-index:1000!important;background:transparent!important;border-radius:0!important;transform:none!important;filter:none!important;animation:none!important}";
     document.head.appendChild(style);
     main.innerHTML =
       '<div id="hud"><div class="now">' +
@@ -3071,6 +3264,7 @@
     addEventListener("message", receive);
     for (const name of ["state-change", "time-update", "ended", "error"])
       document.addEventListener("strmcx-" + name, siteEvent);
+    put("inPlayer", path + location.search, sessionStorage);
     startRun();
     connect();
     if (open) controls(true);

@@ -14,7 +14,7 @@ const mock = (done) =>
   const b = await chromium.launch({ channel: "chrome" });
   for (const where of process.argv[2]
     ? [process.argv[2]]
-    : ["frame", "foreign", "miruro"]) {
+    : ["frame", "miruro"]) {
     const c = await b.newContext({
         viewport: { width: 1920, height: 1080 },
         userAgent: UA,
