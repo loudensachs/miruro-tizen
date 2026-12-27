@@ -1,11 +1,10 @@
 {
   "name": "miruro-tizen",
   "appName": "Miruro",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Unofficial TV interface for Miruro with remote navigation, a local library and playback controls.",
   "packageType": "mods",
   "websiteURL": "https://www.miruro.cx/",
-  "evaluateScriptOnDocumentStart": true,
   "main": "miruro.js",
   "keys": [
     "MediaPlayPause",
@@ -15,10 +14,6 @@
     "MediaFastForward",
     "MediaRewind",
     "MediaTrackNext",
-    "MediaTrackPrevious",
-    "ColorF0Red",
-    "ColorF1Green",
-    "ColorF2Yellow",
-    "ColorF3Blue"
+    "MediaTrackPrevious"
   ]
 }
