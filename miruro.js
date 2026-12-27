@@ -1,6 +1,7 @@
-// Miruro for TizenBrew. No media URLs, server or account access.
+// Miruro for TizenBrew. Uses the site's own player. No media URLs or account access.
 (function () {
   "use strict";
+  const BUILD = "1.3.0";
   const origin = "https://www.miruro.cx",
     embed = "https://strm.cx";
   const one = (s, el = document) => el.querySelector(s),
@@ -34,105 +35,253 @@
   if (window !== top) {
     if (!sources.includes(location.origin) || window.__miruroBridge) return;
     window.__miruroBridge = true;
+    const born = Date.now(),
+      trace = [];
     let connected = false,
-      video,
-      engine = "auto",
-      configured,
-      display,
-      lastSent = 0;
-    const send = (payload) => parent.postMessage({ miruroTV: payload }, origin);
-    function applyPlayer() {
-      const v = one("video"),
-        pl = one("media-player");
-      if (!v) return;
-      if (v !== video) {
-        video = v;
-        for (const name of [
-          "playing",
-          "pause",
-          "ended",
-          "error",
-          "seeked",
-          "canplay",
-        ])
-          v.addEventListener(name, () => report(true));
-      }
-      if (pl && configured !== pl && "preferNativeHLS" in pl) {
-        configured = pl;
-        const enabled =
-          engine !== "web" && !!v.canPlayType("application/vnd.apple.mpegurl");
-        if (pl.preferNativeHLS !== enabled) pl.preferNativeHLS = enabled;
-      }
+      attempt = 0,
+      engine = "",
+      want = false,
+      blocked = false,
+      staleSrc = "",
+      staleUntil = 0,
+      lastTry = 0,
+      lastSent = 0,
+      lastError = "",
+      fatal = false,
+      codecs = [],
+      raw = false,
+      plays = 0,
+      display;
+    const send = (payload) => {
+      payload.attempt = attempt;
+      parent.postMessage({ miruroTV: payload }, origin);
+    };
+    // Kept short and free of URLs so the diagnostics screen is safe to photograph.
+    const clean = (s) =>
+      String(s == null ? "" : s)
+        .replace(/(https?|blob):\S+/g, "<url>")
+        .slice(0, 110);
+    function log(s) {
+      const last = trace[trace.length - 1];
+      if (last && last.s === s) last.n++;
+      else trace.push({ t: Date.now() - born, s, n: 1 });
+      if (trace.length > 60) trace.shift();
+    }
+    const isVideo = (v) => v && v.tagName === "VIDEO";
+    const video = () => one("video"),
+      player = () => one("media-player");
+    const provider = () => {
+      const pl = player();
+      return pl && pl.provider ? pl.provider.type : "";
+    };
+    const nativeHls = () => {
+      const v = video() || document.createElement("video");
+      return v.canPlayType("application/vnd.apple.mpegurl");
+    };
+    const stale = () => {
+      const v = video();
+      return !!(
+        staleSrc &&
+        v &&
+        v.currentSrc === staleSrc &&
+        Date.now() < staleUntil
+      );
+    };
+    function markStale() {
+      const v = video();
+      staleSrc = (v && v.currentSrc) || "";
+      staleUntil = Date.now() + 9000;
+    }
+    // Media events do not bubble, but a capturing listener still sees them.
+    for (const name of [
+      "loadstart",
+      "loadedmetadata",
+      "loadeddata",
+      "canplay",
+      "playing",
+      "pause",
+      "waiting",
+      "stalled",
+      "emptied",
+      "seeked",
+      "ended",
+      "encrypted",
+    ])
+      document.addEventListener(
+        name,
+        (e) => {
+          if (!isVideo(e.target)) return;
+          log(name + " rs" + e.target.readyState);
+          if (name === "playing") fatal = false;
+          if (/loadedmetadata|loadeddata|canplay/.test(name)) kick(true);
+          if (/playing|pause|ended|seeked|canplay/.test(name)) report(true);
+        },
+        true,
+      );
+    document.addEventListener(
+      "error",
+      (e) => {
+        if (!isVideo(e.target) || !e.target.error) return;
+        lastError = clean(
+          "media " + e.target.error.code + " " + (e.target.error.message || ""),
+        );
+        log("ERROR " + lastError);
+        report(true);
+      },
+      true,
+    );
+    document.addEventListener(
+      "hls-error",
+      (e) => {
+        const d = e.detail || {};
+        const text = clean(
+          "hls " +
+            (d.fatal ? "FATAL " : "") +
+            (d.details || d.type || "") +
+            (d.response && d.response.code ? " http" + d.response.code : "") +
+            (d.error && d.error.message ? " " + d.error.message : ""),
+        );
+        if (d.fatal || !lastError) lastError = text;
+        if (d.fatal) fatal = true;
+        log(text);
+      },
+      true,
+    );
+    document.addEventListener(
+      "provider-change",
+      () => setTimeout(() => log("provider " + (provider() || "none")), 0),
+      true,
+    );
+    try {
+      const add = MediaSource.prototype.addSourceBuffer;
+      MediaSource.prototype.addSourceBuffer = function (type) {
+        const short = clean(type).replace(/;?\s*codecs=/, " ");
+        try {
+          const buffer = add.call(this, type);
+          codecs = codecs.concat(short).slice(-2);
+          log("buffer " + short);
+          buffer.addEventListener("error", () => log("APPEND ERROR " + short));
+          return buffer;
+        } catch (e) {
+          lastError = "buffer " + short + " " + e.name;
+          fatal = true;
+          log("BUFFER REFUSED " + short + " " + e.name);
+          throw e;
+        }
+      };
+    } catch (_) {}
+    function skin() {
       if (!display) {
         display = document.createElement("style");
         // Leave the player's captions, subtitle renderer and skip controls intact.
         display.textContent =
           "html,body,main,strmcx-player,media-player,media-provider,video{background:transparent!important;border-radius:0!important;box-shadow:none!important}media-player,media-provider,video{filter:none!important;transform:none!important}video{object-fit:contain!important}media-controls,.vds-gestures,.vds-controls,.vds-scrim,.vds-buffering-indicator,.strmcx-idle-play,.strmcx-speed-indicator,.vds-announcer,.strmcx-status{display:none!important}html.mtv-started .strmcx-idle-poster,html.mtv-started media-poster{display:none!important}";
-        (document.head || document.documentElement).appendChild(display);
       }
+      const home = document.head || document.documentElement;
+      if (!display.isConnected && home) home.appendChild(display);
+      display.disabled = raw;
+    }
+    function applyEngine() {
+      const pl = player();
+      if (!pl || !engine || !("preferNativeHLS" in pl)) return;
+      const native = engine === "native" && !!nativeHls();
+      if (pl.preferNativeHLS === native) return;
+      markStale();
+      log("engine -> " + (native ? "native" : "web"));
+      pl.preferNativeHLS = native;
+    }
+    // Playing is a goal, not a one-off command. Never wait for buffered data first:
+    // a TV decoder may only start loading once play() has been called.
+    function kick(now) {
+      const v = video();
+      if (!want || blocked || !v || !v.paused || v.ended || stale()) return;
+      if (!now && Date.now() - lastTry < 1500) return;
+      if (now && Date.now() - lastTry < 120) return;
+      lastTry = Date.now();
+      plays++;
+      log("play() rs" + v.readyState);
+      let result;
+      try {
+        result = v.play();
+      } catch (e) {
+        return log("play threw " + e.name);
+      }
+      if (result && result.then)
+        result.then(
+          () => log("play ok"),
+          (e) => {
+            log("play " + e.name);
+            if (e.name === "NotAllowedError" && want) {
+              blocked = true;
+              send({ blocked: true });
+            } else if (e.name !== "AbortError")
+              lastError = clean("play " + e.name + " " + e.message);
+          },
+        );
     }
     function report(force) {
       if (!connected) return;
-      applyPlayer();
-      const v = video;
-      if (!v || !v.isConnected) return;
-      const now = Date.now();
-      if (!force && now - lastSent < (v.paused ? 1900 : 460)) return;
+      skin();
+      applyEngine();
+      kick(false);
+      const v = video(),
+        now = Date.now();
+      if (!force && now - lastSent < (v && !v.paused ? 460 : 900)) return;
       lastSent = now;
-      const pl = one("media-player");
+      const base = {
+        found: !!v,
+        provider: provider(),
+        lastError,
+        fatal,
+        codecs,
+        plays,
+        nativeAvailable: !!nativeHls(),
+        trace: trace.slice(-26),
+      };
+      if (!v) return send(base);
+      const pl = player();
       let frames = -1,
+        dropped = 0,
         buffered = 0;
       try {
-        frames = v.getVideoPlaybackQuality
-          ? v.getVideoPlaybackQuality().totalVideoFrames
-          : v.webkitDecodedFrameCount;
+        const q = v.getVideoPlaybackQuality && v.getVideoPlaybackQuality();
+        frames = q ? q.totalVideoFrames : v.webkitDecodedFrameCount;
+        dropped = q ? q.droppedVideoFrames : 0;
         for (let n = 0; n < v.buffered.length; n++)
-          if (v.buffered.start(n) <= v.currentTime + 0.1)
+          if (v.buffered.start(n) <= v.currentTime + 0.5)
             buffered = v.buffered.end(n);
       } catch (_) {}
-      if (!v.paused && v.readyState >= 2)
+      if (!v.paused && v.currentTime > 0)
         document.documentElement.classList.add("mtv-started");
-      const levels =
-        pl && pl.qualities ? Array.from(pl.qualities, (q) => q.height) : [];
-      send({
-        time: v.currentTime,
-        total: isFinite(v.duration) ? v.duration : 0,
-        paused: v.paused,
-        ended: v.ended,
-        ready: v.readyState,
-        buffering: v.readyState < 3 && !v.paused,
-        buffered,
-        frames,
-        width: v.videoWidth,
-        height: v.videoHeight,
-        sound:
-          typeof v.webkitAudioDecodedByteCount === "number"
-            ? v.webkitAudioDecodedByteCount
-            : -1,
-        muted: v.muted || !v.volume,
-        mediaError: v.error ? v.error.code : 0,
-        levels,
-        nativeAvailable: !!(
-          pl &&
-          "preferNativeHLS" in pl &&
-          v.canPlayType("application/vnd.apple.mpegurl")
-        ),
-        provider: pl && pl.provider ? pl.provider.type : "",
-        cc: !!one("media-caption-button:not([aria-disabled=true])"),
-      });
-    }
-    function play(v, pl) {
-      try {
-        const action =
-          pl && pl.state && pl.state.canPlay ? pl.play() : v.play();
-        if (action && action.catch)
-          action.catch((e) => {
-            if (e.name !== "AbortError")
-              send({ playError: e.name || "Playback failed" });
-          });
-      } catch (_) {
-        send({ playError: "Playback failed" });
-      }
+      send(
+        Object.assign(base, {
+          time: v.currentTime,
+          total: isFinite(v.duration) ? v.duration : 0,
+          duration: String(v.duration),
+          paused: v.paused,
+          ended: v.ended,
+          ready: v.readyState,
+          network: v.networkState,
+          buffering: v.readyState < 3 && !v.paused,
+          stale: stale(),
+          buffered,
+          frames,
+          dropped,
+          width: v.videoWidth,
+          height: v.videoHeight,
+          box: v.clientWidth + "x" + v.clientHeight,
+          volume: v.volume,
+          sound:
+            typeof v.webkitAudioDecodedByteCount === "number"
+              ? v.webkitAudioDecodedByteCount
+              : -1,
+          muted: v.muted || !v.volume,
+          mediaError: v.error ? v.error.code : 0,
+          levels:
+            pl && pl.qualities ? Array.from(pl.qualities, (q) => q.height) : [],
+          cc: !!one("media-caption-button:not([aria-disabled=true])"),
+        }),
+      );
     }
     addEventListener("message", (e) => {
       if (
@@ -145,22 +294,44 @@
       const msg = e.data,
         c = msg.tvCommand;
       if (c === "hello") {
-        if (engine !== msg.engine) {
-          configured = null;
-          engine = msg.engine;
+        if (msg.attempt !== attempt) {
+          attempt = msg.attempt;
+          lastError = "";
+          fatal = false;
+          blocked = false;
+          lastTry = 0;
+          log("attempt " + attempt + " " + msg.engine);
         }
+        engine = msg.engine;
+        want = !!msg.want;
         connected = true;
+        skin();
+        applyEngine();
         send({ bridge: true });
         report(true);
         return;
       }
-      if (!connected) return;
-      const v = one("video"),
-        pl = one("media-player");
-      if (!v) return;
-      if (c === "Play" || c === "Toggle" || c === "Pause") {
-        if (c === "Play" || (c === "Toggle" && v.paused)) play(v, pl);
-        else v.pause();
+      if (!connected || msg.attempt !== attempt) return;
+      const v = video(),
+        pl = player();
+      if (c === "Play") {
+        want = true;
+        blocked = false;
+        kick(true);
+      } else if (c === "Pause") {
+        want = false;
+        if (v) v.pause();
+      } else if (c === "leave") {
+        // The parent is about to load another source into this same frame.
+        want = false;
+        markStale();
+        if (v) v.pause();
+        return;
+      } else if (c === "raw") {
+        raw = !raw;
+        skin();
+      } else if (!v) {
+        return;
       } else if (c === "seek" && Number.isFinite(msg.time)) {
         v.currentTime = Math.min(v.duration || Infinity, Math.max(0, msg.time));
       } else if (c === "cc") {
@@ -191,13 +362,20 @@
       }
       report(true);
     });
-    setInterval(() => report(false), 500);
+    setInterval(() => report(false), 450);
     addEventListener(
       "keydown",
       (e) => {
         if (!connected || !e.isTrusted || !keys[e.keyCode]) return;
         e.preventDefault();
         e.stopImmediatePropagation();
+        // The parent focuses this frame when playback needs a real button press.
+        if (blocked && ["Enter", "Play", "Toggle"].includes(key(e))) {
+          blocked = false;
+          want = true;
+          kick(true);
+          return send({ gesture: true });
+        }
         if (!e.repeat || [37, 38, 39, 40].includes(e.keyCode))
           send({ key: key(e) });
       },
@@ -424,7 +602,7 @@
       if (watch) {
         if (
           one("#player-container strmcx-embed,#player-container iframe") ||
-          one('select[aria-label="Server"]')
+          trigger("Server")
         )
           return done();
       } else if (search) {
@@ -1534,36 +1712,182 @@
     frameTime = 0,
     seekTimer,
     seekTo = null,
-    sourceChange = 0,
     resumeAt = 0,
     lastProgress = 0,
-    lastFrameCount = -1,
+    lastSign = 0,
+    signature = "",
+    advances = 0,
     stalled = false,
+    nudged = false,
+    blocked = false,
+    switching = false,
+    errorSince = 0,
     previousTime = 0,
     loadedMenu = "",
     lastIcon = "",
-    engine = "tv";
-  const selectLanguage = () => one('select[aria-label="Language"]');
-  const selectServer = () => one('select[aria-label="Server"]');
-  const selectedText = (s) =>
-    s && s.selectedIndex >= 0 ? txt(s.options[s.selectedIndex]) : "";
-  const serverName = () =>
-    selectedText(selectServer()).replace(/\s*·\s*dl\b/i, "") || "Default";
-  function command(tvCommand, time) {
-    if (!frame || !frameOrigin) return;
-    frame.postMessage({ tvCommand, time, engine }, frameOrigin);
+    attempt = 0,
+    attempts = [],
+    tried = [],
+    manualServer = false,
+    siteError = "",
+    siteEvents = 0,
+    helloCount = 0,
+    frameCount = 0,
+    foreignFrame = "",
+    engine = "web";
+  // The site renders these menus as <select> on some browsers and as custom
+  // comboboxes on others, including Samsung TVs. Support both.
+  const trigger = (label) =>
+    one('select[aria-label="' + label + '"]') ||
+    one('[role="combobox"][aria-label="' + label + '"]');
+  const isSelect = (el) => !!el && el.tagName === "SELECT";
+  const leaves = (el) =>
+    all("*", el)
+      .filter((n) => !n.children.length && !n.closest("svg"))
+      .map(txt)
+      .filter(Boolean);
+  const tidy = (parts) => parts.filter((s) => !/^dl$/i.test(s)).join(" · ");
+  const pickers = { Language: [], Server: [] };
+  const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+  let pickerQueue = Promise.resolve();
+  function currentName(label) {
+    const el = trigger(label);
+    if (!el) return "";
+    if (isSelect(el))
+      return el.selectedIndex >= 0
+        ? tidy(txt(el.options[el.selectedIndex]).split(/\s*·\s*/))
+        : "";
+    const known = pickers[label].find((o) => o.current),
+      name = leaves(el)[0] || txt(el);
+    return known && known.name.split(" · ")[0] === name ? known.name : name;
   }
-  function shortcut(code, name) {
-    document.body.dispatchEvent(
-      new KeyboardEvent("keydown", {
-        bubbles: true,
-        cancelable: true,
-        key: name,
-        code: name === " " ? "Space" : name,
-        keyCode: code,
-        which: code,
-      }),
+  const serverName = () => currentName("Server") || "Default";
+  function listFor(el) {
+    if (el.getAttribute("aria-expanded") !== "true") return null;
+    return (
+      document.getElementById(
+        el.getAttribute("aria-controls") || el.id + "-list",
+      ) || document.getElementById(el.id + "-list")
     );
+  }
+  async function openList(el) {
+    if (el.getAttribute("aria-expanded") !== "true") el.click();
+    for (let i = 0; i < 30; i++) {
+      const list = listFor(el);
+      if (list && one('[role="option"]', list))
+        return all('[role="option"]', list);
+      await pause(50);
+    }
+    return null;
+  }
+  const usable = (el) =>
+    !el.disabled && el.getAttribute("aria-disabled") !== "true";
+  function queuePicker(job) {
+    pickerQueue = pickerQueue.then(job).catch(() => null);
+    return pickerQueue;
+  }
+  function readPicker(label) {
+    return queuePicker(async () => {
+      const el = trigger(label);
+      if (!el) return (pickers[label] = []);
+      if (isSelect(el))
+        return (pickers[label] = Array.from(el.options)
+          .map((o, index) => ({
+            index,
+            name: tidy(txt(o).split(/\s*·\s*/)),
+            current: el.selectedIndex === index,
+            on: !o.disabled,
+          }))
+          .filter((o) => o.on));
+      const options = await openList(el);
+      if (!options) return pickers[label];
+      pickers[label] = options
+        .map((o, index) => ({
+          index,
+          name: tidy(leaves(o)) || txt(o),
+          current: o.getAttribute("aria-selected") === "true",
+          on: usable(o),
+        }))
+        .filter((o) => o.on);
+      if (el.getAttribute("aria-expanded") === "true") el.click();
+      return pickers[label];
+    });
+  }
+  function choose(label, option) {
+    return queuePicker(async () => {
+      const el = trigger(label);
+      if (!el) return false;
+      if (isSelect(el)) {
+        if (!el.options[option.index]) return false;
+        el.selectedIndex = option.index;
+        el.dispatchEvent(new Event("change", { bubbles: true }));
+      } else {
+        const options = await openList(el);
+        const hit =
+          options &&
+          (options.find(
+            (o, i) => i === option.index && tidy(leaves(o)) === option.name,
+          ) ||
+            options.find((o) => tidy(leaves(o)) === option.name));
+        if (!hit || !usable(hit)) {
+          if (el.getAttribute("aria-expanded") === "true") el.click();
+          return false;
+        }
+        hit.click();
+      }
+      pickers[label].forEach((o) => (o.current = o.index === option.index));
+      return true;
+    });
+  }
+  let reading = false;
+  async function refreshPickers() {
+    reading = true;
+    await readPicker("Language");
+    await readPicker("Server");
+    reading = false;
+    if (panel === "sources" && menuSignature() !== loadedMenu) {
+      const r = y,
+        c = x,
+        first = !loadedMenu.includes("|");
+      controls();
+      if (!first) focus(Math.min(r, rows.length - 1), c);
+    }
+  }
+  // Two ways to reach the player: our bridge inside its frame, and the public
+  // methods of the site's own <strmcx-embed> element when the bridge is absent.
+  const siteEmbed = () => {
+    const el = one("#player-container strmcx-embed");
+    return el && typeof el.play === "function" ? el : null;
+  };
+  function command(tvCommand, time) {
+    if (frame && frameOrigin && (connected || tvCommand === "hello")) {
+      frame.postMessage(
+        { tvCommand, time, engine, attempt, want: wantsPlay },
+        frameOrigin,
+      );
+      return;
+    }
+    const site = basicMode && siteEmbed();
+    if (!site) return;
+    try {
+      if (tvCommand === "Play") site.play();
+      else if (tvCommand === "Pause" || tvCommand === "leave") site.pause();
+      else if (tvCommand === "seek") site.seek(time);
+      else if (tvCommand === "cc") site.toggleCaptions();
+      else if (tvCommand === "sound") site.setMuted(false);
+    } catch (_) {}
+  }
+  function setWant(on) {
+    wantsPlay = on;
+    lastProgress = lastSign = Date.now();
+    command(on ? "Play" : "Pause");
+    if (on && blocked) focusPlayer();
+  }
+  function focusPlayer() {
+    if (activeFrame)
+      try {
+        activeFrame.focus();
+      } catch (_) {}
   }
   function fmt(n) {
     n = Math.max(0, Math.floor(n || 0));
@@ -1604,10 +1928,10 @@
     if (panel) return;
     const h = one("#hud", root);
     if (!h) return;
-    h.hidden = basicMode;
+    h.hidden = false;
     clearTimeout(hideTimer);
     hideTimer = setTimeout(() => {
-      if (seekTo === null) h.hidden = true;
+      if (seekTo === null && (playing || !wantsPlay)) h.hidden = true;
     }, 3900);
     updateHUD();
   }
@@ -1650,15 +1974,17 @@
         ? "Seeking"
         : stalled
           ? "Playback stalled"
-          : !initialized
-            ? wantsPlay
-              ? "Starting…"
-              : "Preparing…"
-            : status.buffering
-              ? "Buffering…"
-              : paused
-                ? "Play"
-                : "Pause",
+          : blocked
+            ? "Press OK to start"
+            : switching
+              ? "Changing server…"
+              : !playing && wantsPlay
+                ? "Starting…"
+                : status.buffering
+                  ? "Buffering…"
+                  : paused
+                    ? "Play"
+                    : "Pause",
     );
     assign(
       one("#mediaInfo", root),
@@ -1731,87 +2057,340 @@
     hud();
   }
   function resetPlayback() {
-    frameTime = Date.now();
-    lastProgress = frameTime;
-    stalled = false;
-    lastFrameCount = -1;
-    initialized = connected = basicMode = false;
+    frameTime = lastProgress = lastSign = Date.now();
+    stalled = nudged = blocked = false;
+    signature = "";
+    advances = errorSince = 0;
+    initialized = playing = connected = basicMode = false;
     status = {};
     previousTime = 0;
+    nextHello = 0;
     clearTimeout(seekTimer);
     seekTo = null;
   }
-  function selectSource(el, index) {
-    if (!el || !el.options[index] || el.options[index].disabled) return;
-    if (el.selectedIndex === index) return closePanel();
-    record();
-    const changingAudio = el === selectLanguage();
-    if (changingAudio) audio = el.options[index].value;
-    resumeAt = status.time || 0;
-    wantsPlay = true;
-    command("Pause");
+  const engineLabel = (name) =>
+    name === "native" ? "TV decoder" : "Web player";
+  function engineOrder() {
+    const first =
+      prefs.mode === "web" || prefs.mode === "native"
+        ? prefs.mode
+        : prefs.works || "web";
+    return first === "web" ? ["web", "native"] : ["native", "web"];
+  }
+  function note(result) {
+    const last = attempts[attempts.length - 1];
+    if (!last || last.done) return;
+    last.result = result;
+    last.server = serverName();
+    last.done = true;
+    last.took = Math.round((Date.now() - last.at) / 1000);
+    last.provider = status.provider || "";
+    put("attempts", attempts.slice(-8), sessionStorage);
+  }
+  // Every start gets a number. The frame echoes it, so a late reply from an
+  // earlier start can never be mistaken for the current one.
+  function begin(next) {
+    note("replaced");
+    attempt++;
+    engine = next;
     resetPlayback();
-    sourceChange = Date.now();
-    engineRetry = false;
-    nextHello = 0;
-    el.selectedIndex = index;
-    el.dispatchEvent(new Event("change", { bubbles: true }));
-    closePanel();
-    notice(
-      changingAudio
-        ? "Audio   ·   " + audio.toUpperCase()
-        : "Server   ·   " + txt(el.options[index]),
+    attempts = attempts
+      .concat({
+        at: Date.now(),
+        server: serverName(),
+        audio,
+        ep,
+        engine,
+        result: "running",
+      })
+      .slice(-8);
+    if (panel === "diagnostics") diagnostics();
+  }
+  async function fail(reason) {
+    if (stalled || switching || loading) return;
+    note(reason);
+    if (status.time > 5) resumeAt = status.time;
+    const order = engineOrder(),
+      used = attempts.filter((a) => a.run === runId).map((a) => a.engine),
+      next = order.find((name) => !used.includes(name));
+    if (next && (next === "web" || status.nativeAvailable) && connected) {
+      notice(reason + "   ·   Trying " + engineLabel(next).toLowerCase());
+      start(next);
+      return;
+    }
+    if (!manualServer && tried.length < 2) {
+      switching = true;
+      const list = await readPicker("Server");
+      const current = list && list.find((o) => o.current);
+      if (current && !tried.includes(current.name)) tried.push(current.name);
+      const option = list && list.find((o) => !tried.includes(o.name));
+      switching = false;
+      if (option) {
+        notice(reason + "   ·   Trying server " + option.name);
+        return selectSource("Server", option, true);
+      }
+    }
+    stalled = true;
+    wantsPlay = false;
+    command("Pause");
+    showDiagnostics();
+    one("#toast", root).hidden = true;
+    refreshPickers();
+  }
+  let runId = 0,
+    playing = false;
+  function start(name) {
+    begin(name);
+    attempts[attempts.length - 1].run = runId;
+  }
+  function startRun() {
+    runId++;
+    siteError = "";
+    start(engineOrder()[0]);
+  }
+  async function selectSource(label, option, automatic) {
+    if (switching) return;
+    if (option.current && !automatic) return closePanel();
+    if (!automatic) {
+      record();
+      if (label === "Server") manualServer = true;
+      else {
+        manualServer = false;
+        tried = [];
+      }
+    }
+    if (status.time > 5) resumeAt = status.time;
+    switching = true;
+    command("leave");
+    if (panel) closePanel();
+    if (!automatic)
+      notice(
+        (label === "Language" ? "Audio   ·   " : "Server   ·   ") + option.name,
+      );
+    const ok = await choose(label, option);
+    if (label === "Language" && ok) {
+      audio = /dub/i.test(option.name) ? "dub" : "sub";
+      pickers.Server = [];
+    }
+    switching = false;
+    wantsPlay = true;
+    startRun();
+    if (!ok) notice("Miruro did not accept that choice");
+  }
+  function sourceButtons(label) {
+    return pickers[label].map((o) =>
+      btn(
+        (o.current ? "✓  " : "") + o.name,
+        () => selectSource(label, o),
+        o.current ? "current" : "",
+      ),
     );
   }
-  function sourceButtons(s) {
-    return s
-      ? Array.from(s.options)
-          .map((option, i) =>
-            btn(
-              (s.selectedIndex === i ? "✓  " : "") +
-                txt(option).replace(/\s*·\s*dl\b/i, ""),
-              () => selectSource(s, i),
-              s.selectedIndex === i ? "current" : "",
-            ),
-          )
-          .filter((_, i) => !s.options[i].disabled)
-      : [];
+  function mediaSummary() {
+    if (basicMode) return "Site player API   ·   no picture data";
+    if (blocked) return "Waiting for a button press";
+    if (!connected) return "Connecting to player…";
+    if (!status.found) return "Waiting for video…";
+    return [
+      status.provider === "video"
+        ? "TV decoder"
+        : status.provider === "hls"
+          ? "Web player"
+          : "Site player",
+      status.height ? status.width + " × " + status.height : "",
+      status.frames >= 0 ? status.frames + " frames" : "",
+      status.muted
+        ? "Muted"
+        : status.sound > 0
+          ? "Audio decoded"
+          : status.sound === 0
+            ? "Waiting for audio"
+            : "",
+      status.mediaError
+        ? "Media error " + status.mediaError
+        : stalled
+          ? "Stalled"
+          : !playing
+            ? "Starting"
+            : status.paused
+              ? "Paused"
+              : status.buffering
+                ? "Buffering"
+                : "",
+    ]
+      .filter(Boolean)
+      .join("   ·   ");
+  }
+  let device;
+  function deviceInfo() {
+    if (device) return device;
+    const ua = navigator.userAgent,
+      grab = (re) => (ua.match(re) || [])[1] || "?",
+      v = document.createElement("video"),
+      ok = (type) => {
+        try {
+          return MediaSource.isTypeSupported(type) ? "yes" : "NO";
+        } catch (_) {
+          return "none";
+        }
+      };
+    device =
+      "Tizen " +
+      grab(/Tizen ([\d.]+)/) +
+      "   Engine " +
+      grab(/(?:Chrome\/|Gecko\)\s*)(\d+[\d.]*)/) +
+      "   Screen " +
+      innerWidth +
+      "x" +
+      innerHeight +
+      " @" +
+      devicePixelRatio +
+      "\nMSE h264 " +
+      ok('video/mp4; codecs="avc1.640032"') +
+      "   aac " +
+      ok('audio/mp4; codecs="mp4a.40.2"') +
+      "   hevc " +
+      ok('video/mp4; codecs="hvc1.1.6.L120.90"') +
+      "   native HLS " +
+      (v.canPlayType("application/vnd.apple.mpegurl") || "no");
+    return device;
   }
   function diagnostics() {
-    const info = one("#diagnostics", root);
-    if (!info) return;
-    let text = basicMode
-      ? "Site controls active • TV playback data unavailable"
-      : !initialized
-        ? "Waiting for video…"
-        : [
-            status.provider === "video"
-              ? "Native video"
-              : status.provider === "hls"
-                ? "Web HLS"
-                : "Site player",
-            status.height ? status.width + " × " + status.height : "",
-            status.frames >= 0 ? status.frames + " frames" : "",
-            status.muted
-              ? "Muted"
-              : status.sound > 0
-                ? "Audio decoded"
-                : status.sound === 0
-                  ? "Waiting for audio"
-                  : "",
-            status.mediaError
-              ? "Media error " + status.mediaError
-              : stalled
-                ? "Stalled"
-                : status.buffering
-                  ? "Buffering"
-                  : status.paused
-                    ? "Paused"
-                    : "",
-          ]
-            .filter(Boolean)
-            .join("   ·   ");
-    assign(info, text);
+    const line = one("#diagnostics", root);
+    if (line) assign(line, mediaSummary());
+    const left = one("#diagLeft", root),
+      right = one("#diagRight", root);
+    if (!left || !right) return;
+    const n = (v, d = 1) => (typeof v === "number" ? v.toFixed(d) : "?");
+    const s = status;
+    assign(
+      left,
+      [
+        "Miruro TV " + BUILD + "   " + new Date().toLocaleTimeString(),
+        deviceInfo(),
+        "",
+        "PAGE   ep " + ep + " " + audio + "   server " + serverName(),
+        "menus  audio " +
+          (trigger("Language") ? trigger("Language").tagName : "MISSING") +
+          " " +
+          pickers.Language.length +
+          "   server " +
+          (trigger("Server") ? trigger("Server").tagName : "MISSING") +
+          " " +
+          pickers.Server.length,
+        "frame  " +
+          (frameOrigin
+            ? frameOrigin.replace("https://", "")
+            : foreignFrame || "NONE") +
+          "   seen " +
+          frameCount +
+          "   hello " +
+          helloCount +
+          "   bridge " +
+          (connected ? "YES" : "NO"),
+        "site   api " +
+          (siteEmbed() ? "yes" : "no") +
+          "   events " +
+          siteEvents +
+          (siteError ? "\n       " + siteError : ""),
+        "",
+        "VIDEO  " +
+          (s.found ? "found" : "NOT FOUND") +
+          "   provider " +
+          (s.provider || "-") +
+          "   " +
+          (blocked ? "NEEDS OK PRESS" : s.stale ? "old source" : ""),
+        "state  ready " +
+          (s.ready === undefined ? "?" : s.ready) +
+          "  net " +
+          (s.network === undefined ? "?" : s.network) +
+          "  " +
+          (s.paused === false ? "PLAYING" : "paused") +
+          "  plays " +
+          (s.plays || 0),
+        "time   " +
+          n(s.time) +
+          " / " +
+          (s.duration || "?") +
+          "   buffered " +
+          n(s.buffered),
+        "image  " +
+          (s.width || 0) +
+          "x" +
+          (s.height || 0) +
+          " in " +
+          (s.box || "?") +
+          "   frames " +
+          (s.frames === undefined ? "?" : s.frames) +
+          "   dropped " +
+          (s.dropped || 0),
+        "sound  bytes " +
+          (s.sound === undefined ? "?" : s.sound) +
+          "   volume " +
+          (s.volume === undefined ? "?" : s.volume) +
+          (s.muted ? "   MUTED" : ""),
+        "codecs " + ((s.codecs || []).join(" + ") || "-"),
+        "error  " +
+          (s.lastError || (s.mediaError ? "media " + s.mediaError : "none")),
+        "",
+        "ATTEMPTS",
+      ]
+        .concat(
+          attempts
+            .slice(-6)
+            .map(
+              (a) =>
+                (a.engine === "native" ? "tv  " : "web ") +
+                a.audio +
+                "  " +
+                a.server +
+                "  →  " +
+                a.result +
+                (a.provider ? " [" + a.provider + "]" : "") +
+                (a.took ? " " + a.took + "s" : ""),
+            ),
+        )
+        .join("\n"),
+    );
+    assign(
+      right,
+      "PLAYER EVENTS\n" +
+        ((s.trace || [])
+          .map(
+            (e) =>
+              (e.t / 1000).toFixed(1).padStart(6) +
+              "  " +
+              e.s +
+              (e.n > 1 ? "  x" + e.n : ""),
+          )
+          .join("\n") || "No data from the player frame"),
+    );
+  }
+  function showDiagnostics() {
+    panel = "diagnostics";
+    rows = [];
+    columns = [];
+    lastButton = null;
+    one("#hud", root).hidden = true;
+    one("#panel", root).innerHTML =
+      '<div class="tray diag">' +
+      row([
+        btn("Try again", () => {
+          closePanel();
+          wantsPlay = true;
+          startRun();
+        }),
+        btn("Audio & servers", () => {
+          controls();
+          refreshPickers();
+        }),
+        btn("Site controls", () => command("raw")),
+        btn("Reload page", () => change(ep)),
+        btn("Close", () => closePanel()),
+      ]) +
+      '<div class="diagText"><pre id="diagLeft"></pre><pre id="diagRight"></pre></div></div>';
+    diagnostics();
+    focus(0, 0);
   }
   function controls(episodes = false) {
     panel = episodes ? "episodes" : "sources";
@@ -1828,13 +2407,16 @@
       esc(ep) +
       "</span></div>";
     if (!episodes) {
-      const languages = sourceButtons(selectLanguage()),
-        servers = sourceButtons(selectServer());
+      const languages = sourceButtons("Language"),
+        servers = sourceButtons("Server");
       if (!languages.length)
-        languages.push(
-          btn(audio.toUpperCase(), () => notice("No other audio listed")),
+        languages.push(btn(audio.toUpperCase(), () => refreshPickers()));
+      if (!servers.length)
+        servers.push(
+          btn(trigger("Server") ? serverName() : "Reload page", () =>
+            trigger("Server") ? refreshPickers() : change(ep),
+          ),
         );
-      if (!servers.length) servers.push(btn("Retry", () => change(ep)));
       const actions = [
         btn("Episodes", () => controls(true)),
         btn("Captions", () => {
@@ -1850,9 +2432,10 @@
         btn("Restart", () => {
           closePanel();
           command("seek", 0);
-          command("Play");
+          setWant(true);
         }),
         btn("Reload", () => change(ep)),
+        btn("Diagnostics", () => showDiagnostics()),
       ];
       if (status.muted)
         actions.push(
@@ -1861,18 +2444,18 @@
             closePanel();
           }),
         );
+      const selectedMode = prefs.mode || "auto";
       const engines = [
+        ["auto", "Auto"],
+        ["web", engineLabel("web")],
+        ["native", engineLabel("native")],
+      ].map(([name, label]) =>
         btn(
-          "TV video",
-          () => setEngine("tv"),
-          engine === "tv" ? "current" : "",
+          label,
+          () => setEngine(name),
+          name === selectedMode ? "current" : "",
         ),
-        btn(
-          "Web player",
-          () => setEngine("web"),
-          engine === "web" ? "current" : "",
-        ),
-      ];
+      );
       if (status.levels && status.levels.length > 1) {
         engines.push(
           btn("Auto quality", () => {
@@ -1948,7 +2531,10 @@
       row([
         btn("Previous", () => step(-1)),
         btn("Next episode", () => step(1)),
-        btn("Audio & servers", () => controls()),
+        btn("Audio & servers", () => {
+          controls();
+          refreshPickers();
+        }),
       ]) +
       row(ranges) +
       '<h2 id="episodeLabel">Episodes</h2><div class="scroll">' +
@@ -1961,26 +2547,29 @@
   }
   function menuSignature() {
     return (
-      [selectLanguage(), selectServer()]
-        .map((el) => (el ? el.value + "|" + el.options.length : ""))
+      ["Language", "Server"]
+        .map((label) =>
+          pickers[label].map((o) => o.name + (o.current ? "*" : "")).join("|"),
+        )
         .join("/") +
       ":" +
       (status.levels || []).join(",")
     );
   }
   function setEngine(next) {
-    if (next === engine) return closePanel();
-    if (next === "tv" && status.nativeAvailable === false)
-      return notice("Native HLS unavailable here. Try a different server.");
-    engine = next;
-    prefs.engine = next;
+    prefs.mode = next;
     put("prefs", prefs);
-    change(ep);
+    closePanel();
+    const target = engineOrder()[0];
+    if (target === engine && playing) return;
+    if (status.time > 5) resumeAt = status.time;
+    wantsPlay = true;
+    startRun();
+    notice(next === "auto" ? "Playback mode   ·   Auto" : engineLabel(next));
   }
   let currentElement,
     activeFrame,
-    nextHello = 0,
-    engineRetry = false;
+    nextHello = 0;
   function findFrame() {
     const box = one("#player-container");
     const el = box && one("strmcx-embed, iframe", box);
@@ -2003,6 +2592,7 @@
     if (!iframe) return null;
     if (iframe !== activeFrame) {
       activeFrame = iframe;
+      frameCount++;
       iframe.style.cssText +=
         ";background:transparent!important;border:0!important;width:100%!important;height:100%!important;transform:none!important";
       iframe.addEventListener("load", () => {
@@ -2017,81 +2607,80 @@
   function connect() {
     if (loading) return;
     const now = Date.now();
-    if (now - sourceChange < 480) return;
     const iframe = findFrame();
     if (iframe && iframe.contentWindow) {
-      const dest = new URL(iframe.src || "about:blank", location.href).origin;
+      let dest = "";
+      try {
+        dest = new URL(iframe.src || "about:blank", location.href).origin;
+      } catch (_) {}
       if (sources.includes(dest)) {
+        foreignFrame = "";
         if (frame !== iframe.contentWindow || frameOrigin !== dest) {
           frame = iframe.contentWindow;
           frameOrigin = dest;
-          resetPlayback();
+          connected = false;
+          frameTime = lastSign = now;
           nextHello = 0;
         }
-        if (!connected && now >= nextHello) {
+        if (!connected && !switching && now >= nextHello) {
+          helloCount++;
           command("hello");
-          nextHello = now + 700;
+          nextHello = now + 500;
         }
+      } else {
+        foreignFrame = dest.replace("https://", "") + " (unsupported)";
+        frame = null;
+        frameOrigin = "";
+        connected = false;
       }
     }
-    const lang = selectLanguage();
-    if (lang && lang.value) audio = lang.value;
     if (
       panel === "episodes" &&
       !one("#panel .scroll button", root) &&
       episodeNodes().length
     )
       controls(true);
-    if (panel === "sources" && menuSignature() !== loadedMenu) {
+    if (!reading && panel === "sources" && menuSignature() !== loadedMenu) {
       const r = y,
         c = x;
       controls();
       focus(r, c);
     }
-    if (!connected && now - frameTime > 5000 && !basicMode) {
+    if (panel) diagnostics();
+    if (switching || stalled) return;
+    if (!connected && !basicMode && now - frameTime > 4500 && siteEmbed()) {
+      // The bridge never answered. The site's own element can still play.
       basicMode = true;
-      one("#hud", root).hidden = true;
-      if (wantsPlay && !panel) {
-        wantsPlay = false;
-        shortcut(32, " ");
-      }
-      notice("Site controls active   ·   ↑ Audio & servers");
+      if (wantsPlay) command("Play");
     }
-    if (connected && !initialized && now - frameTime > 14500 && !stalled)
-      recover("The video did not start");
-    if (!connected && !frame && now - frameTime > 14000 && !panel && !stalled)
-      recover("Player unavailable");
-    if (
-      initialized &&
-      status.paused === false &&
-      !status.ended &&
-      !stalled &&
-      now - lastProgress > 8500
-    )
-      recover("Video stopped advancing");
-  }
-  function recover(reason) {
-    if (stalled || loading) return;
-    stalled = true;
-    if (
-      engine === "tv" &&
-      connected &&
-      !engineRetry &&
-      status.nativeAvailable !== false
-    ) {
-      wantsPlay = wantsPlay || status.paused === false;
-      engineRetry = true;
-      engine = "web";
-      resumeAt = status.time || resumeAt;
-      command("Pause");
-      resetPlayback();
-      nextHello = 0;
-      notice(reason + "   ·   Retrying with web player");
+    if (!wantsPlay || blocked) {
+      lastSign = lastProgress = now;
       return;
     }
-    if (!panel) controls();
-    diagnostics();
-    notice(reason + "   ·   Select a different server");
+    if (!playing) {
+      if (errorSince && now - errorSince > 1800)
+        return fail(status.lastError || "Media error " + status.mediaError);
+      if (siteError && now - frameTime > 2500 && !status.ready)
+        return fail(siteError);
+      if (now - lastSign > 14000 || now - frameTime > 40000)
+        fail(
+          !frame && !basicMode
+            ? "The site did not load a player"
+            : status.ready
+              ? "The video loaded but did not start"
+              : "No video data arrived",
+        );
+      return;
+    }
+    if (status.paused !== false || status.ended) {
+      lastProgress = now;
+      return;
+    }
+    if (now - lastProgress > 9000 && !nudged) {
+      nudged = true;
+      command("seek", (status.time || 0) + 0.3);
+      command("Play");
+    } else if (now - lastProgress > 20000) fail("Video stopped advancing");
   }
   function receive(e) {
     if (
@@ -2100,81 +2689,131 @@
       e.source !== frame ||
       !e.data ||
       !e.data.miruroTV ||
-      loading ||
-      Date.now() - sourceChange < 480
+      loading
     )
       return;
     const data = e.data.miruroTV;
     if (data.key) return handle(data.key);
     if (data.text) return notice(data.text);
-    if (data.playError) {
-      if (data.playError === "NotAllowedError") {
-        notice("Press OK to play");
-        wantsPlay = false;
-        return;
-      }
-      recover("Playback failed");
+    if (switching || data.attempt !== attempt) return;
+    if (data.blocked) {
+      blocked = true;
+      focusPlayer();
+      notice("Press OK to start");
+      updateHUD();
       return;
     }
-    if (data.bridge) {
-      connected = true;
-      basicMode = false;
-      return;
+    if (data.gesture) {
+      blocked = false;
+      wantsPlay = true;
+      lastSign = lastProgress = Date.now();
+      return hud();
     }
-    if (typeof data.time !== "number") return;
+    connected = true;
+    basicMode = false;
+    if (!data.bridge) observe(data);
+  }
+  // Fed by the bridge or, without it, by the site element's own events.
+  function observe(data) {
     const oldTime = status.time || 0,
       now = Date.now();
     status = data;
-    connected = true;
-    basicMode = false;
-    if (data.mediaError && now - frameTime < 1600) return;
-    if (data.mediaError) {
-      recover("Media error " + data.mediaError);
+    if (stalled) {
+      if (panel) diagnostics();
       return;
     }
+    const sign = [
+      data.found,
+      data.provider,
+      data.ready,
+      data.codecs,
+      Math.floor(data.buffered || 0),
+    ].join();
+    if (sign !== signature) {
+      signature = sign;
+      lastSign = now;
+    }
+    if (!data.mediaError && !(data.fatal && !playing)) errorSince = 0;
+    else if (!errorSince) errorSince = now;
+    if (data.stale || typeof data.time !== "number") return;
+    const step_ = data.time - oldTime;
+    if (data.paused || (step_ > 0.05 && step_ < 5)) {
+      lastProgress = now;
+      nudged = false;
+    }
+    if (!data.paused && step_ > 0.05 && step_ < 5) advances++;
     if (
-      data.paused ||
-      data.frames > lastFrameCount ||
-      ((!(data.frames >= 0) || (data.frames === 0 && data.sound > 0)) &&
-        data.time > oldTime + 0.05 &&
-        data.width > 0 &&
-        data.ready >= 2)
-    )
+      !playing &&
+      advances >= 2 &&
+      (basicMode || data.width > 0 || data.frames > 0)
+    ) {
+      playing = true;
       lastProgress = now;
-    lastFrameCount = data.frames;
-    if (!initialized && data.ready >= 2 && data.total > 0) {
+      note("PLAYED");
+      if (!basicMode && prefs.works !== engine) {
+        prefs.works = engine;
+        put("prefs", prefs);
+      }
+      if (!panel) hud();
+    }
+    if (!initialized && data.total > 0 && (data.ready >= 3 || playing)) {
       initialized = true;
-      lastProgress = now;
       const last = recent.find(
         (t) => t.url === path && t.ep === ep && t.audio === audio,
       );
       const at = resumeAt || (last && last.time);
       if (at > 5 && at < data.total - 20 && Math.abs(at - data.time) > 3) {
         command("seek", at);
+        lastSign = lastProgress = now;
         notice("Resuming at " + fmt(at));
       }
       resumeAt = 0;
-      if (panel === "episodes") command("Pause");
-      else if (wantsPlay) command("Play");
-      wantsPlay = false;
       if (!panel) hud();
     }
-    if (panel === "sources") diagnostics();
-    else if (!panel) updateHUD();
+    if (panel) diagnostics();
+    else updateHUD();
     if (data.ended && prefs.next && !panel && !advanced) {
       advanced = true;
       step(1);
     }
-    if (!data.paused && now - lastStore > 12000) {
+    if (!data.paused && playing && now - lastStore > 12000) {
       record();
       lastStore = now;
     }
+  }
+  function siteEvent(e) {
+    if (loading || e.target !== siteEmbed()) return;
+    siteEvents++;
+    const d = e.detail || {};
+    if (e.type === "strmcx-error") {
+      siteError = String(d.title || d.description || "Site player error").slice(
+        0,
+        90,
+      );
+      return;
+    }
+    if (!basicMode || switching) return;
+    const next = Object.assign({ paused: true, time: 0, total: 0 }, status, {
+      ready: 4,
+      frames: -1,
+      sound: undefined,
+    });
+    if (e.type === "strmcx-state-change") next.paused = d.state !== "playing";
+    else if (e.type === "strmcx-ended") next.ended = true;
+    else if (typeof d.currentTime === "number") {
+      next.time = d.currentTime;
+      next.ended = false;
+      if (d.currentTime > (status.time || 0)) next.paused = false;
+    }
+    if (d.duration) next.total = d.duration;
+    next.duration = String(next.total);
+    observe(next);
   }
   function player() {
     loading = false;
     ep = params.get("ep") || "1";
     audio = params.get("audio") || "sub";
-    engine = prefs.engine || "tv";
+    attempts = get("attempts", [], sessionStorage);
     activeItem = get("item", {}, sessionStorage);
     activeItem.url = path;
     activeItem.title = txt(one("h1")) || activeItem.title || "Miruro";
@@ -2184,7 +2823,7 @@
       activeItem.banner;
     const style = document.createElement("style");
     style.textContent =
-      "html,body{overflow:hidden!important;background:transparent!important} [data-tv-wrap]{background:transparent!important;transform:none!important;filter:none!important;contain:none!important;isolation:auto!important;clip-path:none!important;overflow:visible!important;position:static!important;opacity:1!important;animation:none!important} [data-tv-wrap]>:not([data-tv-wrap]):not([data-tv-video]){visibility:hidden!important} [data-tv-wrap]:before,[data-tv-wrap]:after{display:none!important} [data-tv-wrap]{mask:none!important;-webkit-mask:none!important;border-radius:0!important} #player-container[data-tv-wrap]{position:fixed!important;inset:0!important;width:100vw!important;height:100vh!important;max-height:none!important;max-width:none!important;z-index:1000!important;margin:0!important;padding:0!important} #player-container [data-tv-wrap]{display:block!important;width:100%!important;height:100%!important;max-height:none!important;max-width:none!important;margin:0!important;padding:0!important} [data-tv-video]{position:absolute!important;top:0!important;left:0!important;width:100vw!important;height:100vh!important;max-width:none!important;max-height:none!important;margin:0!important;padding:0!important;z-index:1000!important;background:transparent!important;border-radius:0!important;transform:none!important;filter:none!important;animation:none!important}";
+      "[data-base-ui-portal]{opacity:0!important;pointer-events:none!important}html,body{overflow:hidden!important;background:transparent!important} [data-tv-wrap]{background:transparent!important;transform:none!important;filter:none!important;contain:none!important;isolation:auto!important;clip-path:none!important;overflow:visible!important;position:static!important;opacity:1!important;animation:none!important} [data-tv-wrap]>:not([data-tv-wrap]):not([data-tv-video]){visibility:hidden!important} [data-tv-wrap]:before,[data-tv-wrap]:after{display:none!important} [data-tv-wrap]{mask:none!important;-webkit-mask:none!important;border-radius:0!important} #player-container[data-tv-wrap]{position:fixed!important;inset:0!important;width:100vw!important;height:100vh!important;max-height:none!important;max-width:none!important;z-index:1000!important;margin:0!important;padding:0!important} #player-container [data-tv-wrap]{display:block!important;width:100%!important;height:100%!important;max-height:none!important;max-width:none!important;margin:0!important;padding:0!important} [data-tv-video]{position:absolute!important;top:0!important;left:0!important;width:100vw!important;height:100vh!important;max-width:none!important;max-height:none!important;margin:0!important;padding:0!important;z-index:1000!important;background:transparent!important;border-radius:0!important;transform:none!important;filter:none!important;animation:none!important}";
     document.head.appendChild(style);
     main.innerHTML =
       '<div id="hud"><div class="now">' +
@@ -2202,16 +2841,19 @@
       ' ↓ Episodes</span></div></div></div><div id="panel"></div>';
     const open = get("episodes", false, sessionStorage);
     put("episodes", false, sessionStorage);
-    wantsPlay = get("playNext", false, sessionStorage);
+    // Choosing an episode is the request to play it. There is no second gate.
+    wantsPlay = !open;
     put("playNext", false, sessionStorage);
-    frameTime = Date.now();
     addEventListener("message", receive);
+    for (const name of ["state-change", "time-update", "ended", "error"])
+      document.addEventListener("strmcx-" + name, siteEvent);
+    startRun();
     connect();
     if (open) controls(true);
     else hud();
     const loop = () => {
       connect();
-      setTimeout(loop, connected && initialized && !panel ? 1700 : 360);
+      setTimeout(loop, connected && playing && !panel ? 1500 : 360);
     };
     setTimeout(loop, 350);
     addEventListener("pagehide", record);
@@ -2234,7 +2876,9 @@
     }
     if (k === "Down" || k === "Up") {
       flushSeek();
+      loadedMenu = "";
       controls(k === "Down");
+      if (k === "Up") refreshPickers();
       return;
     }
     if (k === "Next" || k === "Prev") {
@@ -2247,11 +2891,9 @@
         hud();
         return;
       }
-      if (initialized) {
-        command(k === "Enter" ? "Toggle" : k);
-        lastProgress = Date.now();
-      } else if (basicMode) shortcut(32, " ");
-      else wantsPlay = k === "Play" || (k !== "Pause" && !wantsPlay);
+      if (!playing || blocked) setWant(k !== "Pause");
+      else if (k === "Play" || k === "Pause") setWant(k === "Play");
+      else setWant(status.paused !== false);
     } else if (["Right", "Left", "Forward", "Rewind"].includes(k)) {
       const dir = k === "Right" || k === "Forward" ? 1 : -1;
       if (initialized) {
@@ -2265,8 +2907,7 @@
         );
         clearTimeout(seekTimer);
         seekTimer = setTimeout(flushSeek, 360);
-      } else if (basicMode)
-        shortcut(dir > 0 ? 39 : 37, dir > 0 ? "ArrowRight" : "ArrowLeft");
+      }
     }
     hud();
   }
@@ -2423,6 +3064,7 @@ main.player{background:transparent;pointer-events:none}
 .tray .tools button.focus{background:#f7f6ff}
 #diagnostics{color:#bfbecb;white-space:pre;margin-top:.5vw;min-height:1.5vw;font-size:1.09vw;font-variant-numeric:tabular-nums}
 #episodeLabel{height:2.22vw;font-size:1.45vw;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;margin:.8vw 0}
+.tray.diag{top:0;overflow:hidden;padding-top:1.4vw}.tray.diag .track{overflow:visible}.diagText{display:flex;border-top:1px solid #ffffff27;padding-top:.9vw}.diagText pre{margin:0;font:500 1.12vw/1.42 monospace;color:#f2f1f8;white-space:pre-wrap;overflow-wrap:anywhere;width:58%;padding-right:2vw}.diagText pre+pre{width:42%;color:#c9c4ea;padding:0}
 .tray .scroll{padding:.45vw;height:15.5vw}.tray .scroll button{width:8.1vw}
 :host{-webkit-font-smoothing:antialiased}
 main:not(.player){background:linear-gradient(160deg,#171622 0%,#0a0a0e 46%)}
